@@ -94,9 +94,7 @@ def generate_range_vcf(base_number, offset_before, offset_after):
         full_number = f"{country_code}{new_str}"
         generated_count += 1
         
-        sign = "+" if offset > 0 else ""
-        offset_label = f"{sign}{offset}" if offset != 0 else "BASE"
-        contact_name = f"WA-{country_name}-{new_str[-4:]}-{offset_label}"
+        contact_name = str(generated_count)
         
         lines.append("BEGIN:VCARD")
         lines.append("VERSION:3.0")
@@ -164,7 +162,6 @@ DASHBOARD_TEMPLATE = """
         body { background-color: var(--bg); color: var(--text); display: flex; height: 100vh; overflow: hidden; }
         .sidebar { width: 280px; background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; box-shadow: 10px 0 30px rgba(0,0,0,0.3); z-index: 10; }
         .brand { padding: 30px 20px; font-size: 24px; font-weight: 900; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); }
-        .brand-icon { color: var(--primary); font-size: 28px; filter: drop-shadow(0 0 8px var(--primary)); }
         .nav-menu { padding: 20px 15px; flex: 1; display: flex; flex-direction: column; gap: 10px; }
         .nav-item { padding: 16px 20px; border-radius: 12px; cursor: pointer; display: flex; align-items: center; gap: 15px; font-weight: 700; color: var(--muted); transition: all 0.3s; border: 1px solid transparent; }
         .nav-item:hover { background: rgba(0, 240, 255, 0.05); color: var(--text); }
@@ -325,7 +322,7 @@ DASHBOARD_TEMPLATE = """
             for (const [name, data] of sorted) {
                 if (input.startsWith(data.code) || input.startsWith(data.code.replace("+", ""))) {
                     badge.classList.remove('hidden');
-                    badgeText.innerText = `تم التعرف على: ${data.flag} ${data.ar} (${data.code})`;
+                    badgeText.innerText = `تم التعرف على: ${data.flag} \( {data.ar} ( \){data.code})`;
                     return;
                 }
             }
