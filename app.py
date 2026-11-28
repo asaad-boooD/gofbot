@@ -15,14 +15,15 @@ app.secret_key = "As3ad_Enterprise_Secret_2024"
 SETTINGS_FILE = "settings.json"
 
 COUNTRIES = {
-    "Kuwait": {"code": "+965", "length": 8, "prefixes": ["5", "6", "9"], "ar": "الكويت", "flag": "🇰🇼"},
-    "Saudi Arabia": {"code": "+966", "length": 9, "prefixes": ["5"], "ar": "السعودية", "flag": "🇸🇦"},
-    "UAE": {"code": "+971", "length": 9, "prefixes": ["5"], "ar": "الإمارات", "flag": "🇦🇪"},
-    "Qatar": {"code": "+974", "length": 8, "prefixes": ["3", "5", "6", "7"], "ar": "قطر", "flag": "🇶🇦"},
-    "Bahrain": {"code": "+973", "length": 8, "prefixes": ["3"], "ar": "البحرين", "flag": "🇧🇭"},
-    "Oman": {"code": "+968", "length": 8, "prefixes": ["7", "9"], "ar": "عمان", "flag": "🇴🇲"},
-    "Jordan": {"code": "+962", "length": 9, "prefixes": ["7"], "ar": "الأردن", "flag": "🇯🇴"},
-    "Egypt": {"code": "+20", "length": 10, "prefixes": ["1"], "ar": "مصر", "flag": "🇪🇬"},
+    "Palestine": {"code": "+970", "length": 9, "prefixes": ["56", "59"], "prefix_len": 2, "ar": "فلسطين", "flag": "🇵🇸"},
+    "Kuwait": {"code": "+965", "length": 8, "prefixes": ["5", "6", "9"], "prefix_len": 1, "ar": "الكويت", "flag": "🇰🇼"},
+    "Saudi Arabia": {"code": "+966", "length": 9, "prefixes": ["5"], "prefix_len": 1, "ar": "السعودية", "flag": "🇸🇦"},
+    "UAE": {"code": "+971", "length": 9, "prefixes": ["5"], "prefix_len": 1, "ar": "الإمارات", "flag": "🇦🇪"},
+    "Qatar": {"code": "+974", "length": 8, "prefixes": ["3", "5", "6", "7"], "prefix_len": 1, "ar": "قطر", "flag": "🇶🇦"},
+    "Bahrain": {"code": "+973", "length": 8, "prefixes": ["3"], "prefix_len": 1, "ar": "البحرين", "flag": "🇧🇭"},
+    "Oman": {"code": "+968", "length": 8, "prefixes": ["7", "9"], "prefix_len": 1, "ar": "عمان", "flag": "🇴🇲"},
+    "Jordan": {"code": "+962", "length": 9, "prefixes": ["77", "78", "79"], "prefix_len": 2, "ar": "الأردن", "flag": "🇯🇴"},
+    "Egypt": {"code": "+20", "length": 10, "prefixes": ["10", "11", "12", "15"], "prefix_len": 2, "ar": "مصر", "flag": "🇪🇬"},
 }
 
 def load_settings():
@@ -41,61 +42,44 @@ def save_settings(data):
         json.dump(current, f)
 
 def detect_country(number):
-    """يحاول اكتشاف الدولة من الرقم ويعيد (كود الدولة، اسم الدولة، الطول، البادئات)"""
     clean = number.strip().replace(" ", "").replace("-", "")
     if not clean.startswith("+"):
         clean = "+" + clean
-    
-    # ترتيب حسب طول كود الدولة (الأطول أولاً) لتجنب التداخل
     sorted_countries = sorted(COUNTRIES.items(), key=lambda x: len(x[1]["code"]), reverse=True)
-    
     for name, data in sorted_countries:
         if clean.startswith(data["code"]):
-            return data["code"], name, data["length"], data["prefixes"]
-    
-    return None, None, None, None
+            return data["code"], name, data["length"], data["prefixes"], data.get("prefix_len", 1)
+    return None, None, None, None, None
 
-def generate_range_vcf(base_number, offset_before, offset_after):
-    country_code, country_name, local_length, valid_prefixes = detect_country(base_number)
+def generate_range_vcf(base_number, offset_before, offset_after, mode="sequential"):
+    country_code, country_name, local_length, valid_prefixes, prefix_len = detect_country(base_number)
     
     if not country_code:
-        raise ValueError("لم يتم التعرف على الدولة. تأكد من إدخال الرقم بصيغة دولية (مثلاً +974... لقطر أو +968... لعمان).")
+        raise ValueError("لم يتم التعرف على الدولة. تأكد من إدخال الرقم بصيغة دولية.")
     
     clean_base = base_number.strip().replace(" ", "").replace("-", "")
     if not clean_base.startswith("+"):
         clean_base = "+" + clean_base
     
     local_part = clean_base[len(country_code):]
-    
     try:
         local_int = int(local_part)
     except ValueError:
         raise ValueError("الرقم المحلي غير صالح.")
     
     if len(local_part) != local_length:
-        raise ValueError(f"طول الرقم المحلي لدولة {COUNTRIES[country_name]['ar']} يجب أن يكون {local_length} رقماً، لكنه {len(local_part)}.")
+        raise ValueError(f"طول الرقم المحلي لدولة {COUNTRIES[country_name]['ar']} يجب أن يكون {local_length} رقماً.")
     
     lines = []
     generated_count = 0
     skipped_count = 0
-    
-    for offset in range(-offset_before, offset_after + 1):
-        new_int = local_int + offset
-        new_str = str(new_int).zfill(local_length)
-        
-        if new_str[0] not in valid_prefixes:
-            skipped_count += 1
-            continue
-        
-        if len(new_str) != local_length:
-            skipped_count += 1
-            continue
-        
+    counter = 0  # عدّاد تسلسلي للتسمية Wa-1, Wa-2, ...
+
+    def add_contact(new_str):
+        nonlocal counter
+        counter += 1
         full_number = f"{country_code}{new_str}"
-        generated_count += 1
-        
-        contact_name = str(generated_count)
-        
+        contact_name = f"Wa-{counter}"
         lines.append("BEGIN:VCARD")
         lines.append("VERSION:3.0")
         lines.append(f"FN:{contact_name}")
@@ -103,6 +87,31 @@ def generate_range_vcf(base_number, offset_before, offset_after):
         lines.append(f"TEL;TYPE=CELL,VOICE:{full_number}")
         lines.append(f"NOTE:Country: {country_name} | Generated by As3ad Platform on {datetime.now().strftime('%Y-%m-%d')}")
         lines.append("END:VCARD")
+    
+    if mode == "random":
+        total_needed = offset_before + offset_after
+        attempts = 0
+        max_attempts = total_needed * 5
+        while generated_count < total_needed and attempts < max_attempts:
+            prefix = random.choice(valid_prefixes)
+            suffix_length = local_length - prefix_len
+            suffix = "".join(random.choices(string.digits, k=suffix_length))
+            new_str = prefix + suffix
+            add_contact(new_str)
+            generated_count += 1
+            attempts += 1
+    else:
+        for offset in range(-offset_before, offset_after + 1):
+            new_int = local_int + offset
+            new_str = str(new_int).zfill(local_length)
+            if len(new_str) != local_length:
+                skipped_count += 1
+                continue
+            if new_str[:prefix_len] not in valid_prefixes:
+                skipped_count += 1
+                continue
+            add_contact(new_str)
+            generated_count += 1
     
     vcf_content = "\r\n".join(lines) + "\r\n"
     return vcf_content, generated_count, skipped_count, country_name
@@ -157,11 +166,12 @@ DASHBOARD_TEMPLATE = """
     <title>As3ad Platform | Dashboard</title>
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
     <style>
-        :root { --bg: #050810; --panel: #0f172a; --panel-light: #1e293b; --primary: #00f0ff; --success: #10b981; --danger: #f43f5e; --warning: #f59e0b; --text: #e2e8f0; --muted: #64748b; --border: #1e293b; }
+        :root { --bg: #050810; --panel: #0f172a; --primary: #00f0ff; --success: #10b981; --danger: #f43f5e; --warning: #f59e0b; --text: #e2e8f0; --muted: #64748b; --border: #1e293b; }
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Cairo', sans-serif; }
         body { background-color: var(--bg); color: var(--text); display: flex; height: 100vh; overflow: hidden; }
         .sidebar { width: 280px; background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; box-shadow: 10px 0 30px rgba(0,0,0,0.3); z-index: 10; }
         .brand { padding: 30px 20px; font-size: 24px; font-weight: 900; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); }
+        .brand-icon { color: var(--primary); font-size: 28px; filter: drop-shadow(0 0 8px var(--primary)); }
         .nav-menu { padding: 20px 15px; flex: 1; display: flex; flex-direction: column; gap: 10px; }
         .nav-item { padding: 16px 20px; border-radius: 12px; cursor: pointer; display: flex; align-items: center; gap: 15px; font-weight: 700; color: var(--muted); transition: all 0.3s; border: 1px solid transparent; }
         .nav-item:hover { background: rgba(0, 240, 255, 0.05); color: var(--text); }
@@ -183,14 +193,15 @@ DASHBOARD_TEMPLATE = """
         .btn-success { background: var(--success); color: white; }
         .btn-success:hover { box-shadow: 0 0 20px rgba(16, 185, 129, 0.4); transform: translateY(-2px); }
         .btn:disabled { background: #1e293b; color: var(--muted); cursor: not-allowed; transform: none; box-shadow: none; }
-        
         .info-box { background: rgba(0, 240, 255, 0.05); border: 1px solid rgba(0, 240, 255, 0.2); border-radius: 12px; padding: 20px; margin-bottom: 20px; line-height: 1.8; font-size: 14px; }
         .info-box strong { color: var(--primary); }
-        .info-box .highlight { background: rgba(0, 240, 255, 0.15); padding: 2px 6px; border-radius: 4px; color: var(--primary); font-family: monospace; }
-        
+        .mode-selector { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 15px; }
+        .mode-btn { padding: 15px; border: 2px solid var(--border); border-radius: 12px; background: rgba(0,0,0,0.3); color: var(--muted); cursor: pointer; text-align: center; transition: 0.3s; font-weight: 700; font-family: 'Cairo'; }
+        .mode-btn.active { border-color: var(--primary); background: rgba(0, 240, 255, 0.1); color: var(--primary); }
+        .mode-btn .desc { font-size: 12px; color: var(--muted); margin-top: 5px; font-weight: 400; display: block; }
+        .mode-btn.active .desc { color: #b8e6ea; }
         .country-badge { display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 10px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); color: var(--success); font-weight: 700; margin-top: 10px; }
         .country-badge.hidden { display: none; }
-        
         .result-box { background: #000; border: 1px solid var(--border); border-radius: 16px; padding: 20px; margin-top: 20px; display: none; }
         .result-box.active { display: block; }
         .result-stat { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 15px; }
@@ -198,7 +209,6 @@ DASHBOARD_TEMPLATE = """
         .result-stat .value { color: var(--primary); font-weight: 900; font-size: 20px; }
         .preview-list { background: #000; border-radius: 10px; padding: 15px; max-height: 250px; overflow-y: auto; margin-top: 15px; font-family: monospace; font-size: 13px; direction: ltr; text-align: left; }
         .preview-list div { padding: 3px 0; color: var(--success); }
-        
         @media (max-width: 768px) {
             body { flex-direction: column; }
             .sidebar { width: 100%; flex-direction: row; align-items: center; padding: 0 10px; height: 70px; border-left: none; border-bottom: 1px solid var(--border); overflow-x: auto; }
@@ -207,6 +217,7 @@ DASHBOARD_TEMPLATE = """
             .nav-item { padding: 10px; font-size: 13px; white-space: nowrap; }
             .logout-btn { padding: 10px; border-top: none; font-size: 14px; white-space: nowrap; }
             .main-content { padding: 20px; }
+            .mode-selector { grid-template-columns: 1fr; }
         }
     </style>
 </head>
@@ -222,18 +233,17 @@ DASHBOARD_TEMPLATE = """
 
     <div class="main-content active" id="gen-section">
         <div class="header-title">🔢 مولّد جهات الاتصال بالجملة</div>
-        
         <div class="info-box">
             <strong>💡 الدول المدعومة:</strong> 
             {% for name, data in countries.items() %}{{ data.flag }} {{ data.ar }}{% if not loop.last %} — {% endif %}{% endfor %}
             <br><br>
-            أدخل رقماً شخصياً تعرفه من أي دولة مدعومة، وسيتعرف النظام على الدولة تلقائياً ويولّد أرقاماً "محيطة" به. استوردها إلى جهات اتصال هاتفك، وسيظهر لك واتساب من يملك حساباً.
+            أدخل رقماً شخصياً تعرفه، وسيتعرف النظام على الدولة تلقائياً. سيتم فحص البادئات بدقة، ثم تسمية جهات الاتصال بشكل تسلسلي: <strong>Wa-1, Wa-2, Wa-3...</strong>
         </div>
 
         <div class="panel">
             <div class="panel-title">⚙️ إعدادات التوليد</div>
             <div class="form-group">
-                <label>اختر الدولة (اختياري - لملء رمز الدولة)</label>
+                <label>اختر الدولة (اختياري لملء رمز الدولة)</label>
                 <select id="countrySelect" onchange="fillCountryCode()">
                     <option value="">-- اختر الدولة --</option>
                     {% for name, data in countries.items() %}
@@ -243,9 +253,22 @@ DASHBOARD_TEMPLATE = """
             </div>
             <div class="form-group">
                 <label>الرقم الأساسي (بصيغة دولية)</label>
-                <input type="text" id="baseNumber" placeholder="+96555271780" dir="ltr" style="text-align: left; font-family: monospace;" oninput="detectCountryInput()">
+                <input type="text" id="baseNumber" placeholder="+970592123456" dir="ltr" style="text-align: left; font-family: monospace;" oninput="detectCountryInput()">
                 <div class="country-badge hidden" id="countryBadge">
                     <span>✅</span> <span id="countryBadgeText">تم التعرف على الدولة</span>
+                </div>
+            </div>
+            <div class="form-group">
+                <label>وضع التوليد</label>
+                <div class="mode-selector">
+                    <div class="mode-btn active" id="modeSeq" onclick="setMode('sequential')">
+                        📏 متسلسل
+                        <span class="desc">أرقام متتالية حول الرقم الأساسي</span>
+                    </div>
+                    <div class="mode-btn" id="modeRnd" onclick="setMode('random')">
+                        🎲 عشوائي
+                        <span class="desc">أرقام عشوائية في نطاق البادئات الصحيحة</span>
+                    </div>
                 </div>
             </div>
             <div class="form-group">
@@ -258,11 +281,10 @@ DASHBOARD_TEMPLATE = """
             </div>
             <button class="btn btn-primary" onclick="generateContacts()" id="genBtn">✨ توليد جهات الاتصال</button>
             <button class="btn btn-success" onclick="downloadVCF()" id="dlBtn" style="display:none;">⬇️ تحميل ملف VCF</button>
-            
             <div class="result-box" id="resultBox">
                 <div class="result-stat"><span>الدولة:</span><span class="value" id="resCountry">-</span></div>
                 <div class="result-stat"><span>إجمالي الأرقام التي تم توليدها:</span><span class="value" id="resTotal">0</span></div>
-                <div class="result-stat"><span>أرقام تم تخطيها (خارج النطاق):</span><span class="value" id="resSkipped">0</span></div>
+                <div class="result-stat"><span>أرقام تم تخطيها (بادئة غير صالحة):</span><span class="value" id="resSkipped">0</span></div>
                 <div style="margin-top: 15px; font-size: 13px; color: var(--muted);">معاينة أول 10 أرقام:</div>
                 <div class="preview-list" id="previewList"></div>
             </div>
@@ -278,12 +300,13 @@ DASHBOARD_TEMPLATE = """
                 <label>Apify API Token (اختياري)</label>
                 <input type="text" id="apifyTokenInput" placeholder="apify_api_..." value="{{ apify_token }}">
             </div>
-            <button class="btn btn-primary" onclick="saveSettings()" id="saveBtn">💾 حفظ المفاتيح</button>
+            <button class="btn btn-primary" onclick="saveSettings()">💾 حفظ المفاتيح</button>
         </div>
     </div>
 
     <script>
         let lastGeneratedVCF = null;
+        let currentMode = 'sequential';
         const countriesData = {{ countries|tojson }};
 
         function switchTab(tab) {
@@ -296,6 +319,12 @@ DASHBOARD_TEMPLATE = """
                 document.getElementById('settings-section').classList.add('active');
                 document.querySelectorAll('.nav-item')[1].classList.add('active');
             }
+        }
+
+        function setMode(m) {
+            currentMode = m;
+            document.getElementById('modeSeq').classList.toggle('active', m === 'sequential');
+            document.getElementById('modeRnd').classList.toggle('active', m === 'random');
         }
 
         function fillCountryCode() {
@@ -311,18 +340,12 @@ DASHBOARD_TEMPLATE = """
             const input = document.getElementById('baseNumber').value.trim();
             const badge = document.getElementById('countryBadge');
             const badgeText = document.getElementById('countryBadgeText');
-            
-            if (input.length < 3) {
-                badge.classList.add('hidden');
-                return;
-            }
-            
-            // البحث عن الدولة بالترتيب حسب طول الكود (الأطول أولاً)
+            if (input.length < 3) { badge.classList.add('hidden'); return; }
             const sorted = Object.entries(countriesData).sort((a, b) => b[1].code.length - a[1].code.length);
             for (const [name, data] of sorted) {
                 if (input.startsWith(data.code) || input.startsWith(data.code.replace("+", ""))) {
                     badge.classList.remove('hidden');
-                    badgeText.innerText = `تم التعرف على: ${data.flag} \( {data.ar} ( \){data.code})`;
+                    badgeText.innerText = `تم التعرف على: ${data.flag} ${data.ar} (${data.code})`;
                     return;
                 }
             }
@@ -333,9 +356,8 @@ DASHBOARD_TEMPLATE = """
             const base = document.getElementById('baseNumber').value.trim();
             const before = parseInt(document.getElementById('offsetBefore').value) || 0;
             const after = parseInt(document.getElementById('offsetAfter').value) || 0;
-            
             if (!base) { alert("يرجى إدخال الرقم الأساسي"); return; }
-            if (before + after === 0) { alert("يجب تحديد نطاق (قبل/بعد)"); return; }
+            if (before + after === 0) { alert("يجب تحديد نطاق"); return; }
             
             const btn = document.getElementById('genBtn');
             btn.disabled = true; btn.innerHTML = `⏳ جاري التوليد...`;
@@ -344,16 +366,10 @@ DASHBOARD_TEMPLATE = """
                 const res = await fetch('/api/generate-range', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({base, before, after})
+                    body: JSON.stringify({base, before, after, mode: currentMode})
                 });
-                
                 const data = await res.json();
-                
-                if (!res.ok) {
-                    alert(data.error || "حدث خطأ");
-                    btn.disabled = false; btn.innerHTML = `✨ توليد جهات الاتصال`;
-                    return;
-                }
+                if (!res.ok) { alert(data.error); btn.disabled = false; btn.innerHTML = `✨ توليد جهات الاتصال`; return; }
                 
                 lastGeneratedVCF = data.filename;
                 document.getElementById('resCountry').innerText = data.country_ar;
@@ -369,11 +385,7 @@ DASHBOARD_TEMPLATE = """
                     div.innerText = n;
                     previewBox.appendChild(div);
                 });
-                
-            } catch (e) {
-                alert("خطأ: " + e.message);
-            }
-            
+            } catch (e) { alert("خطأ: " + e.message); }
             btn.disabled = false; btn.innerHTML = `✨ توليد جهات الاتصال`;
         }
 
@@ -426,12 +438,13 @@ def generate_range():
     base = data.get('base', '').strip()
     before = int(data.get('before', 0))
     after = int(data.get('after', 0))
+    mode = data.get('mode', 'sequential')
     
     if before < 0 or after < 0 or (before + after) > 1000:
         return {"error": "النطاق يجب أن يكون بين 0 و 1000 إجمالاً."}, 400
     
     try:
-        vcf_content, total, skipped, country_name = generate_range_vcf(base, before, after)
+        vcf_content, total, skipped, country_name = generate_range_vcf(base, before, after, mode)
     except ValueError as e:
         return {"error": str(e)}, 400
     
