@@ -1,56 +1,115 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-As3ad Platform - Router SMS Tester
-Send test SMS from your own TR1905 / LuCI routers.
-Message is router number only, so you can identify router from your phone.
-IP list is loaded from ips.txt and shown as numbered checkboxes.
+As3ad Platform - Router SMS Sender
+SMS sending platform via TR1905 / LuCI routers
 """
 
 import os
 import json
-import socket
+import time
+import random
 import threading
+import queue
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
 
-import requests
-import urllib3
-from flask import Flask, request, render_template_string, redirect, url_for, jsonify
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+try:
+    import requests
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except ImportError:
+    pass
 
 app = Flask(__name__)
 app.secret_key = "As3ad_Enterprise_Secret_2024"
 
-# ============== System Files ==============
+# ====================== System Files ======================
 SETTINGS_FILE = "settings.json"
+TARGETS_FILE = "targets.txt"
+TEXTS_FILE = "texts.txt"
 IPS_FILE = "ips.txt"
 CHECKED_FILE = "sms_checked.txt"
+SUCCESS_FILE = "sms_success.txt"
 CONFIRMED_FILE = "confirmed_routers.txt"
 JOB_STATUS_FILE = "job_status.json"
 
-# ============== Default Settings ==============
+# ====================== Default Settings ======================
 DEFAULT_SMS_USER = "smsuser"
 DEFAULT_SMS_PASS = "123456"
 DEFAULT_ROUTER_USER = "admin"
 DEFAULT_ROUTER_PASS = "admin"
 
-# ============== Current Job State ==============
+# Ready texts - English only
+READY_TEXTS = [
+    "Hello, how are you?",
+    "Good morning, I wish you a happy day",
+    "Good evening, how are things with you?",
+    "Hi, we miss you",
+    "Hello, how is your health?",
+    "Peace be upon you",
+    "I am fine thank God, and you?",
+    "Hopefully you are well",
+    "God give you health",
+    "Thanks, how is the family?",
+    "Is everything fine?",
+    "Where have you been for so long",
+    "Welcome",
+    "God protect you",
+    "God bless you",
+    "How is work?",
+    "Hopefully coming days will be better",
+    "Do not worry",
+    "Any service?",
+    "At your service",
+    "God make it easy for you",
+    "Good health",
+    "Welcome",
+    "You light up the world",
+    "How is study?",
+    "God give you strength",
+    "Stay well",
+    "Greetings to you",
+    "Good evening",
+    "Good morning",
+    "What is new with you?",
+    "Happy new year",
+    "Nice to meet you",
+    "Goodbye",
+    "See you soon",
+    "Good morning, how are you?",
+    "Hi, hope you are doing well",
+    "Hello, just checking in",
+    "Hey, long time no see",
+    "Thanks, appreciate it",
+    "Alright, take care",
+    "Have a nice day",
+    "See you soon",
+    "Best regards",
+    "Take care of yourself",
+]
+
+# Current job state (in memory + file)
 job_lock = threading.Lock()
 current_job = {
     "running": False,
     "stop_requested": False,
     "total": 0,
     "done": 0,
-    "sent": 0,
+    "success": 0,
     "failed": 0,
-    "confirmed": 0,
     "current_target": "",
     "started_at": None,
+    "messages_per_ip": 1,
+    "workers": 4,
+    "delay_min": 8,
+    "delay_max": 18,
     "phone": "",
+    "use_ready_texts": False,
 }
 
-# ============== Helper Functions ==============
+# ====================== Helper Functions ======================
 
 def load_json(path, default=None):
     if default is None:
@@ -82,23 +141,29 @@ def append_line(path, line):
         except Exception:
             pass
 
+def normalize_target(target):
+    target = target.strip()
+    if not target:
+        return ""
+    target = target.replace(" ", "").replace("-", "")
+    return target
+
 def normalize_ip(value):
     value = value.strip()
     if not value:
         return ""
     return value
 
-# ============== IP List Functions ==============
+# ====================== IP List Functions ======================
 
 def load_routers():
     """
-    Load routers from ips.txt.
+    Load IP list from ips.txt and return numbered routers.
     Supported formats per line:
     1) 192.168.1.1
     2) 192.168.1.1:8080
     3) Label,192.168.1.1,80
     4) Label,192.168.1.1,80,admin,admin,smsuser,123456
-    Returns list with numbered routers: number = 1, 2, 3...
     """
     routers = []
     lines = load_lines(IPS_FILE)
@@ -154,7 +219,6 @@ def load_routers():
             "sms_user": sms_user,
             "sms_pass": sms_pass,
             "online": None,
-            "last_test": "",
             "last_result": "",
             "confirmed": False,
         })
@@ -171,6 +235,7 @@ def load_confirmed_numbers():
     return confirmed
 
 def is_router_online(ip, port):
+    import socket
     try:
         sock = socket.create_connection((ip, port), timeout=3)
         sock.close()
@@ -180,17 +245,14 @@ def is_router_online(ip, port):
 
 def send_sms_via_router(router, phone):
     """
-    Send test SMS from one router.
-    Message is router number only, so user can identify router from phone.
+    Send SMS from one router.
+    Message is router number only, so user can identify router from his phone.
     Example: Router 3 sends message "3"
-    Returns (sent, detail)
-    sent = True means request reached router, NOT confirmed delivery.
-    Real confirmation is done by user checking his phone.
     """
     router_number = router["number"]
     router_ip = router["ip"]
     router_port = router.get("port", 80)
-    message = str(router_number)  # Number only
+    message = str(router_number)
 
     if router_port == 80:
         base_url = f"http://{router_ip}"
@@ -215,14 +277,14 @@ def send_sms_via_router(router, phone):
     except Exception as e:
         return False, f"FAILED - {str(e)}"
 
-# ============== HTML Template ==============
+# ====================== HTML Template ======================
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>As3ad Platform - Router SMS Tester</title>
+<title>As3ad Platform - Router SMS Sender</title>
 <style>
 body { font-family: Arial, sans-serif; background: #f4f4f4; padding: 20px; }
 .container { max-width: 950px; margin: auto; background: white; padding: 20px; border-radius: 10px; }
@@ -234,7 +296,6 @@ input[type=text], input[type=password], input[type=number] { padding: 8px; width
 button { padding: 9px 16px; cursor: pointer; border: none; border-radius: 6px; background: #007bff; color: white; }
 button.green { background: #28a745; }
 button.red { background: #dc3545; }
-button.gray { background: #6c757d; }
 .online { color: green; font-weight: bold; }
 .offline { color: red; font-weight: bold; }
 .confirmed { color: green; font-weight: bold; }
@@ -251,7 +312,7 @@ function toggleAll(source) {
 </head>
 <body>
 <div class="container">
-<h1>As3ad Platform - Router SMS Tester</h1>
+<h1>As3ad Platform - Router SMS Sender</h1>
 <p style="text-align:center;">Message is router number only. Check your phone, the number in the message tells you which router sent it.</p>
 <p style="text-align:center;">IP list is loaded from <code>ips.txt</code> file.</p>
 
@@ -260,7 +321,6 @@ function toggleAll(source) {
 <input type="text" name="phone" value="{{ phone }}" placeholder="Example: 970599000000" required>
 <button type="submit">Save Phone</button>
 </form>
-
 <hr>
 
 <form method="POST" action="/send_test">
@@ -290,9 +350,7 @@ function toggleAll(source) {
 </td>
 <td>{{ router.last_result or "-" }}</td>
 <td>{% if router.confirmed %}<span class="confirmed">YES - Received</span>{% else %}No{% endif %}</td>
-<td>
-<button type="submit" formaction="/test_single/{{ router.number }}">Test This</button>
-</td>
+<td><button type="submit" formaction="/test_single/{{ router.number }}">Test This</button></td>
 </tr>
 {% endfor %}
 </table>
@@ -320,14 +378,13 @@ function toggleAll(source) {
 <br><button type="submit">Add IP</button>
 </form>
 
-<p style="text-align:center; margin-top:20px; color:#666;">Sent: {{ job.sent }} | Failed: {{ job.failed }} | Confirmed From Phone: {{ job.confirmed }}</p>
-
+<p style="text-align:center; margin-top:20px; color:#666;">Sent: {{ job.sent if job.sent is defined else job.success }} | Failed: {{ job.failed }} | Confirmed: {{ job.confirmed if job.confirmed is defined else 0 }}</p>
 </div>
 </body>
 </html>
 """
 
-# ============== Routes ==============
+# ====================== Routes ======================
 
 @app.route("/")
 def index():
@@ -335,8 +392,6 @@ def index():
     phone = settings.get("phone", "")
     routers = load_routers()
     confirmed = load_confirmed_numbers()
-
-    # Attach saved test results if exists
     saved = load_json(JOB_STATUS_FILE, {})
     results_map = saved.get("results", {})
     for r in routers:
@@ -346,7 +401,6 @@ def index():
             r["online"] = results_map[key].get("online")
         if r["number"] in confirmed:
             r["confirmed"] = True
-
     return render_template_string(HTML_TEMPLATE, routers=routers, phone=phone, job=current_job)
 
 @app.route("/save_phone", methods=["POST"])
@@ -392,14 +446,15 @@ def run_send_test(selected_numbers, phone):
             router, sent, detail = future.result()
             log_line = f"{router['number']} | {router['ip']} | {detail} | Message: {router['number']}"
             append_line(CHECKED_FILE, log_line)
+            if sent:
+                append_line(SUCCESS_FILE, str(router["number"]))
             results[str(router["number"])] = {"online": sent, "last_result": detail}
             with job_lock:
                 current_job["done"] += 1
                 if sent:
-                    current_job["sent"] += 1
+                    current_job["success"] += 1
                 else:
                     current_job["failed"] += 1
-
     save_json(JOB_STATUS_FILE, {"results": results})
 
 @app.route("/send_test", methods=["POST"])
@@ -435,8 +490,6 @@ def confirm():
         return redirect(url_for("index"))
     if router_number > 0:
         append_line(CONFIRMED_FILE, str(router_number))
-        with job_lock:
-            current_job["confirmed"] += 1
     return redirect(url_for("index"))
 
 @app.route("/status")
