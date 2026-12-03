@@ -1,17 +1,29 @@
+# Python
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
-.git/
-.gitignore
 .venv/
 venv/
 env/
+
+# Git
+.git/
+.gitignore
+
+# Logs
 *.log
+
+# Runtime data files (created on the server, never baked into the image)
 targets.txt
+phones.txt
 sms_checked.txt
 sms_success.txt
 job_status.json
+
+# Legacy / unused
 settings.json
 texts.txt
+
+# OS
 .DS_Store
