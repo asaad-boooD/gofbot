@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.git/
+.gitignore
+.venv/
+venv/
+env/
+*.log
+targets.txt
+sms_checked.txt
+sms_success.txt
+job_status.json
+settings.json
+texts.txt
+.DS_Store
