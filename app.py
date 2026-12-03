@@ -2,11 +2,15 @@
 # -*- coding: utf-8 -*-
 """
 As3ad Platform - Router SMS Tester
-Sends a numbered SMS through each router so you can identify
-which router is working and which is not.
+Sends numbered SMS (or custom texts) through each router so you can
+identify which router is working and which is not.
 
-Supports multiple recipient phone numbers (paste or upload a file),
-and export of the currently selected targets.
+Features:
+  • Multiple recipient phone numbers (paste or upload file)
+  • Optional message text file (if provided → random text per router;
+    if absent → the router's sequence number is sent)
+  • Operations log page showing exactly what each router sent and to whom
+  • Export of currently selected targets
 """
 
 import os
@@ -29,11 +33,13 @@ app = Flask(__name__)
 app.secret_key = "As3ad_Enterprise_Secret_2024"
 
 # ====================== System Files ======================
-TARGETS_FILE     = "targets.txt"
-PHONES_FILE      = "phones.txt"
-CHECKED_FILE     = "sms_checked.txt"
-SUCCESS_FILE     = "sms_success.txt"
-JOB_STATUS_FILE  = "job_status.json"
+TARGETS_FILE    = "targets.txt"
+PHONES_FILE     = "phones.txt"
+TEXTS_FILE      = "texts.txt"
+CHECKED_FILE    = "sms_checked.txt"
+SUCCESS_FILE    = "sms_success.txt"
+OPERATIONS_FILE = "operations.jsonl"
+JOB_STATUS_FILE = "job_status.json"
 
 # ====================== Default Credentials ======================
 DEFAULT_SMS_USER    = "smsuser"
@@ -57,6 +63,7 @@ current_job = {
     "delay_min": 8,
     "delay_max": 18,
     "phones": [],
+    "mode": "number",   # "number" or "text"
 }
 
 # ====================== Helpers ======================
@@ -104,7 +111,6 @@ def normalize_phone(phone):
     phone = (phone or "").strip()
     if not phone:
         return None
-    # Strip spaces, dashes, parentheses
     for ch in (" ", "-", "(", ")", "\t"):
         phone = phone.replace(ch, "")
     return phone or None
@@ -120,6 +126,29 @@ def load_checked():
 
 def load_success_count():
     return len(load_lines(SUCCESS_FILE))
+
+def append_operation(op):
+    with open(OPERATIONS_FILE, "a", encoding="utf-8") as f:
+        f.write(json.dumps(op, ensure_ascii=False) + "\n")
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except Exception:
+            pass
+
+def load_operations():
+    ops = []
+    if os.path.exists(OPERATIONS_FILE):
+        with open(OPERATIONS_FILE, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ops.append(json.loads(line))
+                except Exception:
+                    pass
+    return ops
 
 # ====================== Router Logic ======================
 
@@ -211,11 +240,16 @@ def send_sms(session, protocol, host, port, phone, text):
         return False, str(e)[:120]
 
 def process_one_target(target, seq_num, phones, messages_per_ip,
-                       delay_min, delay_max, stop_event):
-    """Process one router. Sends its number as SMS to ALL phone numbers."""
+                       delay_min, delay_max, texts_list, stop_event):
+    """
+    Process one router.
+    - If texts_list is not empty: send a random text from it.
+    - Otherwise: send the router's sequence number.
+    Returns (target, ok, msg, operation_dict_or_None).
+    """
     full = normalize_target(target)
     if not full:
-        return full, False, "INVALID TARGET"
+        return full, False, "INVALID TARGET", None
 
     host, port = full.split(":")
     session = requests.Session()
@@ -223,44 +257,70 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
 
     protocol, stok = router_login(session, host, port)
     if not stok:
-        return full, False, "LOGIN FAIL"
+        return full, False, "LOGIN FAIL", None
 
     if not enable_sms_gateway(session, protocol, host, port, stok):
         time.sleep(1)
         if not enable_sms_gateway(session, protocol, host, port, stok):
-            return full, False, "GATEWAY FAIL"
+            return full, False, "GATEWAY FAIL", None
 
     time.sleep(1.5)
 
-    success_sends = 0
-    total_sends = 0
+    # Decide the text for each round
+    mode = "text" if texts_list else "number"
+    round_texts = []
     for i in range(messages_per_ip):
+        if texts_list:
+            base_text = random.choice(texts_list)
+            if messages_per_ip > 1:
+                round_texts.append(f"{base_text} ({i+1})")
+            else:
+                round_texts.append(base_text)
+        else:
+            if messages_per_ip == 1:
+                round_texts.append(str(seq_num))
+            else:
+                round_texts.append(f"{seq_num}-{i+1}")
+
+    # Send to every phone, for every round
+    results = []
+    for i, text in enumerate(round_texts):
         if stop_event.is_set():
             break
-        # SMS body = router's sequence number
-        if messages_per_ip == 1:
-            text = str(seq_num)
-        else:
-            text = f"{seq_num}-{i+1}"
-
         for phone in phones:
-            ok, resp = send_sms(session, protocol, host, port, phone, text)
-            total_sends += 1
-            if ok:
-                success_sends += 1
-            time.sleep(0.5)  # tiny gap between phones
-
+            ok, _ = send_sms(session, protocol, host, port, phone, text)
+            results.append({
+                "phone": phone,
+                "text": text,
+                "ok": bool(ok),
+                "round": i + 1,
+            })
+            time.sleep(0.5)
         time.sleep(random.uniform(delay_min, delay_max))
 
-    expected = messages_per_ip * len(phones)
+    success_sends = sum(1 for r in results if r["ok"])
+    total_sends = len(results)
+
+    op = {
+        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "target": full,
+        "seq": seq_num,
+        "mode": mode,
+        "results": results,
+    }
+    append_operation(op)
+
     if success_sends > 0:
-        return full, True, f"SENT {success_sends}/{expected} (id={seq_num})"
-    return full, False, "SMS FAIL"
+        return full, True, f"SENT {success_sends}/{total_sends} (id={seq_num})", op
+    return full, False, "SMS FAIL", op
 
 # ====================== Job Runner ======================
 
 def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_targets=None):
     global current_job
+
+    # Load texts file (empty list = use sequence numbers)
+    texts_list = load_lines(TEXTS_FILE)
 
     stop_event = threading.Event()
     current_job.update({
@@ -275,11 +335,11 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_tar
         "done": 0,
         "success": 0,
         "failed": 0,
+        "mode": "text" if texts_list else "number",
     })
 
     all_targets = load_lines(TARGETS_FILE)
 
-    # Number map: position in original file
     seq_map = {}
     for i, t in enumerate(all_targets):
         key = normalize_target(t)
@@ -320,7 +380,7 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_tar
         seq_num = seq_map.get(key, 0)
         return process_one_target(
             target, seq_num, phones, messages_per_ip,
-            delay_min, delay_max, stop_event
+            delay_min, delay_max, texts_list, stop_event
         )
 
     try:
@@ -333,7 +393,7 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_tar
                 result = future.result()
                 if result is None:
                     continue
-                target, ok, msg = result
+                target, ok, msg, op = result
                 append_line(CHECKED_FILE, target)
                 current_job["done"] += 1
                 if ok:
@@ -407,7 +467,10 @@ body{background:var(--bg);color:var(--text);min-height:100vh}
 .top{background:var(--panel);border-bottom:1px solid var(--border);padding:16px 24px;display:flex;justify-content:space-between;align-items:center}
 .brand{font-size:22px;font-weight:900;display:flex;align-items:center;gap:8px}
 .brand span{color:var(--primary);filter:drop-shadow(0 0 6px var(--primary))}
-.logout{color:var(--danger);text-decoration:none;font-weight:700;font-size:14px}
+.nav-links{display:flex;gap:18px;align-items:center}
+.nav-links a{text-decoration:none;font-weight:700;font-size:14px}
+.nav-links .logs-link{color:var(--primary)}
+.nav-links .logout{color:var(--danger)}
 .wrap{max-width:960px;margin:0 auto;padding:28px 18px}
 h1{font-size:24px;font-weight:900;margin-bottom:22px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:16px;padding:24px;margin-bottom:20px}
@@ -431,6 +494,7 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
 .stat-box .n{font-size:22px;font-weight:900;color:var(--primary)}
 .stat-box .l{font-size:12px;color:var(--muted);margin-top:4px}
 .info{background:rgba(0,240,255,.05);border:1px solid rgba(0,240,255,.18);border-radius:10px;padding:14px;font-size:13px;line-height:1.7;margin-bottom:16px}
+.info a{color:var(--primary)}
 .ok{color:var(--success)}.fail{color:var(--danger)}
 .progress-bar{height:8px;background:#1e293b;border-radius:4px;overflow:hidden;margin:12px 0}
 .progress-bar div{height:100%;background:var(--primary);transition:width .3s}
@@ -443,22 +507,27 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
 .targets-toolbar .count{color:var(--primary);font-weight:700}
 .phones-count{font-size:12px;color:var(--muted);margin-top:6px}
 .phones-count b{color:var(--primary)}
+.mode-badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:900;margin-left:8px}
+.mode-number{background:rgba(0,240,255,.15);color:var(--primary);border:1px solid rgba(0,240,255,.35)}
+.mode-text{background:rgba(16,185,129,.15);color:var(--success);border:1px solid rgba(16,185,129,.35)}
 @media(max-width:700px){.row,.stat{grid-template-columns:1fr 1fr}.stat{grid-template-columns:1fr 1fr}}
 </style>
 </head>
 <body>
 <div class="top">
   <div class="brand"><span>⚡</span> As3ad Router Tester</div>
-  <a href="/logout" class="logout">Logout</a>
+  <div class="nav-links">
+    <a href="/logs" class="logs-link">📋 Operations Log</a>
+    <a href="/logout" class="logout">Logout</a>
+  </div>
 </div>
 
 <div class="wrap">
   <h1>Router SMS Tester</h1>
 
   <div class="info">
-    Each SMS body is just the router's <b>number</b> (its position in your targets file),
-    sent to <b>every</b> phone number in your list. When the SMS arrives,
-    the number tells you exactly which router works.
+    Each router sends a numbered SMS (or a custom text) to <b>every</b> phone in your list.
+    Open the <a href="/logs">Operations Log</a> to see exactly what each router sent.
   </div>
 
   <div class="stat">
@@ -494,7 +563,7 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
     <div class="targets-list" id="targetsList" style="display:none"></div>
   </div>
 
-  <!-- 2. Recipient phone numbers -->
+  <!-- 2. Phones -->
   <div class="card">
     <div class="card-title">2) Recipient Phone Numbers</div>
     <div class="fg">
@@ -505,12 +574,38 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
       <label>Or paste numbers here (one per line)</label>
       <textarea id="phonesInput" placeholder="+972500000001&#10;+972500000002&#10;+972500000003"></textarea>
     </div>
+    <button class="btn btn-p" onclick="savePhones()">💾 Save Phones</button>
+    <span id="phonesInfo" style="margin-left:12px;font-size:13px;color:var(--muted)"></span>
     <div class="phones-count">Currently: <b id="phonesCount">0</b> phone number(s)</div>
   </div>
 
-  <!-- 3. Settings -->
+  <!-- 3. Texts (optional) -->
   <div class="card">
-    <div class="card-title">3) Sending Settings</div>
+    <div class="card-title">3) Message Text File (Optional)</div>
+    <div class="fg">
+      <label>Upload .txt file (one text per line) — if provided, texts are used instead of router numbers</label>
+      <input type="file" id="textsFile" accept=".txt" onchange="loadTextsFromFile(this)">
+    </div>
+    <div class="fg" id="textsPreviewBox" style="display:none">
+      <label>Preview — <span id="textsCount">0</span> text(s) loaded</label>
+      <textarea id="textsInput" style="min-height:140px"></textarea>
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px">
+      <button class="btn btn-p" onclick="saveTexts()">💾 Save Texts</button>
+      <button class="btn btn-w" onclick="clearTexts()">🗑 Clear Texts</button>
+      <span id="textsInfo" style="font-size:13px;color:var(--muted);align-self:center"></span>
+    </div>
+    <div class="info" style="margin-top:14px;margin-bottom:0">
+      <b>Mode:</b> <span id="currentMode" class="mode-badge mode-number">Number</span><br>
+      <b>If a text file is loaded</b> → each router sends a <u>random text</u> from it.<br>
+      <b>If no text file</b> → each router sends its <b>sequence number</b>.<br>
+      Either way, the exact text sent is recorded on the <a href="/logs">Operations Log</a> page.
+    </div>
+  </div>
+
+  <!-- 4. Settings -->
+  <div class="card">
+    <div class="card-title">4) Sending Settings</div>
     <div class="row">
       <div class="fg">
         <label>Messages per router</label>
@@ -530,15 +625,16 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
     </div>
   </div>
 
-  <!-- 4. Controls -->
+  <!-- 5. Controls -->
   <div class="card">
-    <div class="card-title">4) Controls</div>
+    <div class="card-title">5) Controls</div>
     <div class="btns">
       <button class="btn btn-s" id="btnStart" onclick="startJob()">▶ Start / Resume</button>
       <button class="btn btn-d" id="btnStop" onclick="stopJob()" disabled>⏹ Stop</button>
       <button class="btn btn-w" onclick="resetProgress()">↺ Reset Progress</button>
       <button class="btn btn-p" onclick="downloadTermux()">⬇ Download Termux Script</button>
       <button class="btn btn-p" onclick="downloadSuccess()">⬇ Download Success Results</button>
+      <button class="btn btn-p" onclick="window.location.href='/logs'">📋 Open Operations Log</button>
     </div>
   </div>
 </div>
@@ -610,8 +706,6 @@ function selectOnlyUnchecked(){
   updateSelectedCount();
 }
 
-/* ---------- Export selected targets ---------- */
-
 function exportSelected(){
   const selected = Array.from(document.querySelectorAll('.target-cb:checked'))
     .map(cb => cb.getAttribute('data-target'));
@@ -655,11 +749,91 @@ async function loadPhones(){
   updatePhonesCount();
 }
 
+async function savePhones(){
+  const phones = getPhonesList();
+  const r = await fetch('/api/save-phones', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({phones})
+  });
+  const d = await r.json();
+  document.getElementById('phonesInfo').innerText = d.message || '';
+  updatePhonesCount();
+}
+
 document.getElementById('phonesInput').addEventListener('input', updatePhonesCount);
 
 function getPhonesList(){
   return document.getElementById('phonesInput').value
     .split('\\n').map(s => s.trim()).filter(Boolean);
+}
+
+/* ---------- Texts ---------- */
+
+function loadTextsFromFile(input){
+  const f = input.files[0];
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    document.getElementById('textsInput').value = e.target.result;
+    document.getElementById('textsPreviewBox').style.display = 'block';
+    updateTextsCount();
+  };
+  reader.readAsText(f);
+}
+
+function updateTextsCount(){
+  const n = document.getElementById('textsInput').value
+    .split('\\n').map(s => s.trim()).filter(Boolean).length;
+  document.getElementById('textsCount').innerText = n;
+  updateModeBadge(n);
+}
+
+function updateModeBadge(n){
+  const el = document.getElementById('currentMode');
+  if(n > 0){
+    el.textContent = 'Text';
+    el.className = 'mode-badge mode-text';
+  } else {
+    el.textContent = 'Number';
+    el.className = 'mode-badge mode-number';
+  }
+}
+
+document.getElementById('textsInput')?.addEventListener('input', updateTextsCount);
+
+async function loadTexts(){
+  const r = await fetch('/api/texts');
+  const d = await r.json();
+  const texts = d.texts || [];
+  if(texts.length){
+    document.getElementById('textsInput').value = texts.join('\\n');
+    document.getElementById('textsPreviewBox').style.display = 'block';
+  }
+  document.getElementById('textsCount').innerText = texts.length;
+  updateModeBadge(texts.length);
+}
+
+async function saveTexts(){
+  const texts = document.getElementById('textsInput').value
+    .split('\\n').map(s => s.trim()).filter(Boolean);
+  const r = await fetch('/api/save-texts', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({texts})
+  });
+  const d = await r.json();
+  document.getElementById('textsInfo').innerText = d.message || '';
+  updateModeBadge(texts.length);
+}
+
+async function clearTexts(){
+  if(!confirm('Clear all saved texts? Numbers will be used again.')) return;
+  await fetch('/api/clear-texts', {method:'POST'});
+  document.getElementById('textsInput').value = '';
+  document.getElementById('textsPreviewBox').style.display = 'none';
+  document.getElementById('textsInfo').innerText = 'Texts cleared — number mode active';
+  updateModeBadge(0);
 }
 
 /* ---------- Job control ---------- */
@@ -695,7 +869,7 @@ async function stopJob(){
 }
 
 async function resetProgress(){
-  if(!confirm('Reset all progress? This will clear checked/success files.')) return;
+  if(!confirm('Reset all progress? This will clear checked/success files (logs are kept).')) return;
   await fetch('/api/reset', {method:'POST'});
   await loadTargetsList();
   refreshStatus();
@@ -716,6 +890,7 @@ async function refreshStatus(){
   let line = d.running ? '🟡 Running' : '⚪ Idle';
   if(d.current_target) line += ' | ' + d.current_target;
   if(d.started_at) line += ' | Started: ' + d.started_at;
+  if(d.mode) line += ' | Mode: ' + d.mode;
   document.getElementById('statusLine').innerText = line;
   document.getElementById('btnStart').disabled = !!d.running;
   document.getElementById('btnStop').disabled = !d.running;
@@ -740,7 +915,173 @@ function pollStatus(){
 
 loadTargetsList();
 loadPhones();
+loadTexts();
 refreshStatus();
+</script>
+</body>
+</html>
+"""
+
+LOGS_HTML = """
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>As3ad | Operations Log</title>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#050810;--panel:#0f172a;--primary:#00f0ff;--success:#10b981;--danger:#f43f5e;--warning:#f59e0b;--text:#e2e8f0;--muted:#64748b;--border:#1e293b}
+*{box-sizing:border-box;margin:0;padding:0;font-family:'Cairo',sans-serif}
+body{background:var(--bg);color:var(--text);min-height:100vh}
+.top{background:var(--panel);border-bottom:1px solid var(--border);padding:16px 24px;display:flex;justify-content:space-between;align-items:center}
+.brand{font-size:22px;font-weight:900;display:flex;align-items:center;gap:8px}
+.brand span{color:var(--primary);filter:drop-shadow(0 0 6px var(--primary))}
+.nav-links{display:flex;gap:18px;align-items:center}
+.nav-links a{text-decoration:none;font-weight:700;font-size:14px}
+.nav-links .home-link{color:var(--primary)}
+.nav-links .logout{color:var(--danger)}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 18px}
+h1{font-size:24px;font-weight:900;margin-bottom:18px}
+.info{background:rgba(0,240,255,.05);border:1px solid rgba(0,240,255,.18);border-radius:10px;padding:14px;font-size:13px;line-height:1.7;margin-bottom:16px}
+.btn{padding:12px 16px;border:none;border-radius:10px;font-weight:800;cursor:pointer;font-size:13px;display:inline-flex;align-items:center;gap:6px}
+.btn-p{background:var(--primary);color:#000}
+.btn-w{background:var(--warning);color:#000}
+.btn-d{background:var(--danger);color:#fff}
+.btn-sm{padding:6px 12px;font-size:12px}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:18px}
+.log-entry{background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:10px;overflow:hidden}
+.log-entry summary{cursor:pointer;padding:14px 18px;display:flex;align-items:center;gap:12px;list-style:none;flex-wrap:wrap}
+.log-entry summary::-webkit-details-marker{display:none}
+.log-entry summary::before{content:'▸';color:var(--primary);font-weight:900;transition:.2s;display:inline-block}
+.log-entry[open] summary::before{transform:rotate(90deg)}
+.log-entry[open] summary{border-bottom:1px solid var(--border)}
+.log-entry .seq{color:var(--primary);font-weight:900;font-size:15px;min-width:48px}
+.log-entry .target{font-family:monospace;font-size:13px;color:#cbd5e1}
+.log-entry .ts{color:var(--muted);font-size:11px;margin-left:auto;font-family:monospace}
+.log-entry .mode-badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:900}
+.mode-number{background:rgba(0,240,255,.15);color:var(--primary);border:1px solid rgba(0,240,255,.35)}
+.mode-text{background:rgba(16,185,129,.15);color:var(--success);border:1px solid rgba(16,185,129,.35)}
+.status-badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:900;margin-left:8px}
+.status-ok{background:rgba(16,185,129,.15);color:var(--success);border:1px solid rgba(16,185,129,.35)}
+.status-partial{background:rgba(245,158,11,.15);color:var(--warning);border:1px solid rgba(245,158,11,.35)}
+.status-fail{background:rgba(244,63,94,.15);color:var(--danger);border:1px solid rgba(244,63,94,.35)}
+.results-table{width:100%;border-collapse:collapse;font-size:13px}
+.results-table th{background:rgba(0,0,0,.3);text-align:left;padding:10px 18px;font-size:12px;color:var(--muted);font-weight:800;border-bottom:1px solid var(--border)}
+.results-table td{padding:10px 18px;border-bottom:1px solid rgba(30,41,59,.5);font-family:monospace}
+.results-table tr:last-child td{border-bottom:none}
+.results-table .ok{color:var(--success);font-weight:900}
+.results-table .fail{color:var(--danger);font-weight:900}
+.results-table .text-cell{color:#94a3b8;font-family:'Cairo',sans-serif;font-size:13px}
+.empty{text-align:center;padding:40px;color:var(--muted);font-size:14px}
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="brand"><span>⚡</span> As3ad Router Tester</div>
+  <div class="nav-links">
+    <a href="/" class="home-link">← Back to Dashboard</a>
+    <a href="/logout" class="logout">Logout</a>
+  </div>
+</div>
+
+<div class="wrap">
+  <h1>📋 Operations Log</h1>
+  <div class="info">
+    Every router processed is listed here — showing the exact text sent, to which phone number, and its status.
+  </div>
+
+  <div class="btns">
+    <button class="btn btn-p" onclick="loadLogs()">🔄 Refresh</button>
+    <button class="btn btn-p" onclick="expandAll()">Expand All</button>
+    <button class="btn btn-w" onclick="collapseAll()">Collapse All</button>
+    <button class="btn btn-p" onclick="exportLogs()">⬇ Export Logs</button>
+    <button class="btn btn-d" onclick="clearLogs()">🗑 Clear Logs</button>
+  </div>
+
+  <div class="info" id="logsInfo">Loading...</div>
+  <div id="logsContainer"></div>
+</div>
+
+<script>
+async function loadLogs(){
+  const r = await fetch('/api/logs');
+  const d = await r.json();
+  const logs = d.logs || [];
+
+  const totalTargets = logs.length;
+  const totalSends = logs.reduce((sum, l) => sum + (l.results?.length || 0), 0);
+  const totalOk = logs.reduce((sum, l) =>
+    sum + (l.results || []).filter(r => r.ok).length, 0);
+
+  document.getElementById('logsInfo').innerHTML =
+    `<b>Total:</b> ${totalTargets} router(s) processed | ` +
+    `<b>Sends:</b> ${totalSends} | ` +
+    `<b class="ok" style="color:var(--success)">✅ OK:</b> ${totalOk} | ` +
+    `<b style="color:var(--danger)">❌ Failed:</b> ${totalSends - totalOk}`;
+
+  const container = document.getElementById('logsContainer');
+  if(!logs.length){
+    container.innerHTML = '<div class="empty">No operations logged yet. Run a job to populate this page.</div>';
+    return;
+  }
+
+  container.innerHTML = logs.map(log => {
+    const results = log.results || [];
+    const okCount = results.filter(r => r.ok).length;
+    const total = results.length;
+    let statusClass = 'status-ok';
+    if(okCount === 0) statusClass = 'status-fail';
+    else if(okCount < total) statusClass = 'status-partial';
+
+    const modeClass = log.mode === 'text' ? 'mode-text' : 'mode-number';
+    const modeLabel = log.mode === 'text' ? 'Text' : 'Number';
+
+    const rows = results.map(r =>
+      `<tr>
+        <td>${r.phone}</td>
+        <td class="text-cell">${r.text !== undefined ? '“' + escapeHtml(r.text) + '”' : '-'}</td>
+        <td>${r.round || 1}</td>
+        <td class="${r.ok ? 'ok' : 'fail'}">${r.ok ? '✅ OK' : '❌ FAIL'}</td>
+      </tr>`
+    ).join('');
+
+    return `<details class="log-entry" open>
+      <summary>
+        <span class="seq">#${log.seq}</span>
+        <span class="target">${log.target}</span>
+        <span class="mode-badge ${modeClass}">${modeLabel}</span>
+        <span class="status-badge ${statusClass}">${okCount}/${total} OK</span>
+        <span class="ts">${log.ts}</span>
+      </summary>
+      <table class="results-table">
+        <thead>
+          <tr><th>Phone</th><th>Text Sent</th><th>Round</th><th>Status</th></tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </details>`;
+  }).join('');
+}
+
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[c]));
+}
+
+function expandAll(){ document.querySelectorAll('.log-entry').forEach(d => d.open = true); }
+function collapseAll(){ document.querySelectorAll('.log-entry').forEach(d => d.open = false); }
+
+async function clearLogs(){
+  if(!confirm('Delete all operations logs? This cannot be undone.')) return;
+  await fetch('/api/clear-logs', {method:'POST'});
+  loadLogs();
+}
+
+function exportLogs(){ window.location.href = '/api/export-logs'; }
+
+loadLogs();
 </script>
 </body>
 </html>
@@ -753,6 +1094,12 @@ def index():
     if not session.get("logged_in"):
         return redirect(url_for("login"))
     return render_template_string(DASHBOARD_HTML)
+
+@app.route("/logs")
+def logs_page():
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
+    return render_template_string(LOGS_HTML)
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -794,10 +1141,7 @@ def api_save_targets():
 @app.route("/api/targets")
 def api_targets():
     targets = load_lines(TARGETS_FILE)
-    return jsonify({
-        "targets": targets,
-        "checked": list(load_checked()),
-    })
+    return jsonify({"targets": targets, "checked": list(load_checked())})
 
 # ---------- Phones ----------
 
@@ -809,15 +1153,57 @@ def api_phones():
 def api_save_phones():
     data = request.json or {}
     phones = data.get("phones", []) or []
-    cleaned = []
-    for p in phones:
-        n = normalize_phone(p)
-        if n:
-            cleaned.append(n)
+    cleaned = [normalize_phone(p) for p in phones]
+    cleaned = [p for p in cleaned if p]
     cleaned = list(dict.fromkeys(cleaned))
     with open(PHONES_FILE, "w", encoding="utf-8") as fh:
         fh.write("\n".join(cleaned) + "\n")
     return jsonify({"message": f"Saved {len(cleaned)} phone(s)", "count": len(cleaned)})
+
+# ---------- Texts ----------
+
+@app.route("/api/texts")
+def api_texts():
+    return jsonify({"texts": load_lines(TEXTS_FILE)})
+
+@app.route("/api/save-texts", methods=["POST"])
+def api_save_texts():
+    data = request.json or {}
+    texts = data.get("texts", []) or []
+    cleaned = [t.strip() for t in texts if t and t.strip()]
+    with open(TEXTS_FILE, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(cleaned) + "\n")
+    return jsonify({"message": f"Saved {len(cleaned)} text(s)", "count": len(cleaned)})
+
+@app.route("/api/clear-texts", methods=["POST"])
+def api_clear_texts():
+    if os.path.exists(TEXTS_FILE):
+        os.remove(TEXTS_FILE)
+    return jsonify({"status": "cleared"})
+
+# ---------- Logs ----------
+
+@app.route("/api/logs")
+def api_logs():
+    return jsonify({"logs": load_operations()})
+
+@app.route("/api/clear-logs", methods=["POST"])
+def api_clear_logs():
+    if os.path.exists(OPERATIONS_FILE):
+        os.remove(OPERATIONS_FILE)
+    return jsonify({"status": "cleared"})
+
+@app.route("/api/export-logs")
+def api_export_logs():
+    if not os.path.exists(OPERATIONS_FILE):
+        return "No logs available", 404
+    with open(OPERATIONS_FILE, "r", encoding="utf-8") as f:
+        content = f.read()
+    return Response(
+        content,
+        mimetype="application/x-ndjson",
+        headers={"Content-Disposition": "attachment;filename=operations_log.jsonl"}
+    )
 
 # ---------- Job ----------
 
@@ -827,20 +1213,15 @@ def api_start():
         return jsonify({"error": "A job is already running"}), 400
     data = request.json or {}
 
-    # Phones from request body (preferred) or fall back to saved file
     raw_phones = data.get("phones", None)
     if raw_phones is None:
         raw_phones = load_lines(PHONES_FILE)
-    phones = []
-    for p in raw_phones:
-        n = normalize_phone(p)
-        if n:
-            phones.append(n)
+    phones = [normalize_phone(p) for p in raw_phones]
+    phones = [p for p in phones if p]
     phones = list(dict.fromkeys(phones))
     if not phones:
         return jsonify({"error": "At least one phone number is required"}), 400
 
-    # Persist phones for next visit
     with open(PHONES_FILE, "w", encoding="utf-8") as fh:
         fh.write("\n".join(phones) + "\n")
 
@@ -885,12 +1266,14 @@ def api_status():
     status = {**current_job, **{k: disk.get(k, current_job.get(k)) for k in current_job}}
     status["success"] = load_success_count()
     status["phones_count"] = len(load_lines(PHONES_FILE))
+    status["texts_count"] = len(load_lines(TEXTS_FILE))
     already = load_checked()
     all_t = load_lines(TARGETS_FILE)
     remaining = [t for t in all_t if normalize_target(t) not in already]
     if not status.get("running"):
         status["total"] = len(remaining)
         status["done"] = len(already)
+        status["mode"] = "text" if load_lines(TEXTS_FILE) else "number"
     return jsonify(status)
 
 @app.route("/api/download-success")
@@ -908,6 +1291,7 @@ def api_download_success():
 @app.route("/api/termux-script")
 def api_termux_script():
     phones = load_lines(PHONES_FILE) or ["+972500000000"]
+    texts = load_lines(TEXTS_FILE)
     msg_per = current_job.get("messages_per_ip", 1)
     workers = current_job.get("workers", 4)
     dmin = current_job.get("delay_min", 8)
@@ -916,7 +1300,6 @@ def api_termux_script():
     script = f'''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # As3ad Router SMS Tester - Termux Version
-# SMS body = router number (position in targets.txt)
 
 import os, sys, time, random
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -928,7 +1311,8 @@ except ImportError:
     print("Please run: pip install requests urllib3")
     sys.exit(1)
 
-PHONES = {json.dumps(phones)}
+PHONES = {json.dumps(phones, ensure_ascii=False)}
+TEXTS = {json.dumps(texts, ensure_ascii=False)}
 MSG_PER_IP = {msg_per}
 WORKERS = {workers}
 DELAY_MIN = {dmin}
@@ -956,8 +1340,7 @@ def load_lines(path):
 
 def append(path, line):
     with open(path, "a", encoding="utf-8") as f:
-        f.write(line + "\\n")
-        f.flush()
+        f.write(line + "\\n"); f.flush()
         try: os.fsync(f.fileno())
         except: pass
 
@@ -1035,20 +1418,27 @@ def process(target, seq_num):
         if not enable_gw(s, proto, host, port, stok):
             return full, False, "GATEWAY FAIL"
     time.sleep(1.2)
+
+    mode = "text" if TEXTS else "number"
+    round_texts = []
+    for i in range(MSG_PER_IP):
+        if TEXTS:
+            base = random.choice(TEXTS)
+            round_texts.append(f"{{base}} ({{i+1}})" if MSG_PER_IP > 1 else base)
+        else:
+            round_texts.append(str(seq_num) if MSG_PER_IP == 1 else f"{{seq_num}}-{{i+1}}")
+
     ok_c = 0
     total = 0
-    for i in range(MSG_PER_IP):
-        if MSG_PER_IP == 1:
-            text = str(seq_num)
-        else:
-            text = f"{{seq_num}}-{{i+1}}"
+    for text in round_texts:
         for phone in PHONES:
             total += 1
             if send_sms(s, proto, host, port, phone, text): ok_c += 1
             time.sleep(0.5)
         time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
-    expected = MSG_PER_IP * len(PHONES)
-    if ok_c > 0: return full, True, f"SENT {{ok_c}}/{{expected}} (id={{seq_num}})"
+
+    print(f"  #{{seq_num}} {{full}} [{{mode}}] -> {{ok_c}}/{{total}}")
+    if ok_c > 0: return full, True, f"SENT {{ok_c}}/{{total}} (id={{seq_num}})"
     return full, False, "SMS FAIL"
 
 def main():
@@ -1062,8 +1452,9 @@ def main():
         if key: seq_map[key] = i + 1
     done = load_checked()
     rem = [t for t in all_t if normalize(t) not in done]
+    mode = "TEXT ({{}} texts)".format(len(TEXTS)) if TEXTS else "NUMBER"
     print(f"Total: {{len(all_t)}} | Done: {{len(done)}} | Remaining: {{len(rem)}}")
-    print(f"Phones: {{len(PHONES)}} | Msg/ip: {{MSG_PER_IP}}")
+    print(f"Phones: {{len(PHONES)}} | Msg/ip: {{MSG_PER_IP}} | Mode: {{mode}}")
     if not rem:
         print("Nothing to do.")
         return
