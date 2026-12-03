@@ -20,6 +20,8 @@ phones.txt
 sms_checked.txt
 sms_success.txt
 job_status.json
+operations.jsonl
+texts.txt
 
 # Legacy / unused
 settings.json
