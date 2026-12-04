@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 As3ad Platform - Professional Admin Dashboard (Sequential Round-Robin)
-Sends exactly 1 SMS per router per round, cycling through routers and phones to prevent hangs.
+Fixed: Robust file saving, strict normalization, frontend error alerts.
 """
 
 import os
@@ -11,6 +11,7 @@ import time
 import random
 import html
 import urllib.parse
+import re
 import threading
 from datetime import datetime
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
@@ -74,18 +75,27 @@ def append_line(path, line):
         except Exception: pass
 
 def normalize_target(target):
-    target = target.strip()
+    """Strict normalization for IP:Port targets"""
+    target = str(target).strip().replace(" ", "") # Remove all spaces
     if not target: return None
-    if ":" in target:
-        host, port = target.rsplit(":", 1)
-        return f"{host.strip()}:{port.strip()}"
-    return f"{target.strip()}:443"
+    target = re.sub(r'^https?://', '', target).rstrip('/') # Remove http://
+    if ',' in target: target = target.split(',')[0] # Handle commas
+    
+    # Match IP/Domain and optional port
+    match = re.match(r'^([a-zA-Z0-9\.\-]+)(?::(\d+))?$', target)
+    if match:
+        host = match.group(1)
+        port = match.group(2) or "443"
+        return f"{host}:{port}"
+    return None
 
 def normalize_phone(phone):
-    phone = (phone or "").strip()
+    """Strict normalization for phone numbers (keeps digits and + only)"""
+    phone = str(phone).strip().replace(" ", "").replace("-", "")
     if not phone: return None
-    for ch in (" ", "-", "(", ")", "\t"): phone = phone.replace(ch, "")
-    return phone or None
+    phone = re.sub(r'[^\d+]', '', phone) # Keep only digits and +
+    if len(phone) < 7: return None # Too short to be a real number
+    return phone
 
 def load_checked():
     s = {}
@@ -146,11 +156,8 @@ def send_sms(session, protocol, host, port, phone, text):
 def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, selected_targets=None):
     global current_job
     texts_list = load_lines(TEXTS_FILE)
-    stop_event = threading.Event()
-    
     phones_list = load_lines(PHONES_FILE)
     
-    # 1. Prepare targets
     all_targets = load_lines(TARGETS_FILE)
     if selected_targets:
         targets = [t for t in all_targets if t in selected_targets]
@@ -173,46 +180,41 @@ def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, sel
         with job_lock: current_job["running"] = False; save_json(JOB_STATUS_FILE, current_job)
         return
 
-    # 2. Login to all routers ONCE and keep sessions alive
     router_sessions = {}
     for t in targets:
         full = normalize_target(t)
+        if not full: continue
         host, port = full.split(":")
         sess = requests.Session(); sess.verify = False
         proto, stok = router_login(sess, host, port)
         if stok:
-            router_sessions[t] = {"session": sess, "protocol": proto, "stok": stok, "host": host, "port": port, "alive": True}
+            router_sessions[t] = {"session": sess, "protocol": proto, "stok": stok, "host": host, "port": port, "alive": True, "sent": 0, "failed": 0}
         else:
-            router_sessions[t] = {"alive": False} # Failed to login initially
+            router_sessions[t] = {"alive": False, "sent": 0, "failed": 0}
             
     phone_idx = 0
     
-    # 3. Start the Round-Robin Loop
     try:
         for rnd in range(1, rounds + 1):
-            if stop_event.is_set(): break
+            if current_job.get("stop_requested"): break
             
             for i, t in enumerate(targets):
-                if stop_event.is_set(): break
+                if current_job.get("stop_requested"): break
                 
-                rd = router_sessions[t]
-                if not rd["alive"]: continue # Skip dead routers
+                rd = router_sessions.get(t)
+                if not rd or not rd.get("alive"): continue 
                 
-                # Get next phone number (cycle if we reach the end)
                 phone = phones_list[phone_idx % len(phones_list)]
                 phone_idx += 1
                 
-                # Get text
                 text = random.choice(texts_list) if texts_list else f"{i+1}-{rnd}"
                 
                 with job_lock:
                     current_job["current_target"] = f"{t} (Round {rnd}/{rounds})"
                     save_json(JOB_STATUS_FILE, current_job)
                 
-                # Send SMS
                 ok, err = send_sms(rd["session"], rd["protocol"], rd["host"], rd["port"], phone, text)
                 
-                # If failed, try to re-login once (maybe session expired)
                 if not ok:
                     proto, stok = router_login(rd["session"], rd["host"], rd["port"])
                     if stok:
@@ -221,9 +223,11 @@ def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, sel
                         ok, err = send_sms(rd["session"], rd["protocol"], rd["host"], rd["port"], phone, text)
                     
                     if not ok:
-                        rd["alive"] = False # Mark as dead for the rest of the job
+                        rd["alive"] = False
                 
-                # Log result
+                if ok: rd["sent"] += 1
+                else: rd["failed"] += 1
+                
                 op = {
                     "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "target": t, "seq": i+1, "round": rnd,
@@ -237,18 +241,24 @@ def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, sel
                     else: current_job["failed"] += 1
                     save_json(JOB_STATUS_FILE, current_job)
                 
-                # Delay between routers
                 if i < len(targets) - 1:
                     time.sleep(delay_between_routers)
                     
-            # Delay between rounds
-            if rnd < rounds:
+            if rnd < rounds and not current_job.get("stop_requested"):
                 with job_lock:
                     current_job["current_target"] = f"Round {rnd} finished. Waiting for {delay_between_rounds}s..."
                     save_json(JOB_STATUS_FILE, current_job)
                 time.sleep(delay_between_rounds)
                 
     finally:
+        for t, rd in router_sessions.items():
+            if rd["alive"] and rd["sent"] > 0:
+                status = f"SENT {rd['sent']}/{rounds}"
+                append_line(CHECKED_FILE, f"{t} | {status}")
+                append_line(SUCCESS_FILE, f"{t} | {status}")
+            else:
+                append_line(CHECKED_FILE, f"{t} | FAILED")
+                
         with job_lock:
             current_job["running"] = False
             current_job["current_target"] = ""
@@ -267,7 +277,7 @@ LOGIN_HTML = """
 :root{--bg:#f8fafc;--card:#ffffff;--primary:#2563eb;--primary-hover:#1d4ed8;--text:#1e293b;--muted:#64748b;--border:#e2e8f0;--danger:#ef4444}
 *{box-sizing:border-box;margin:0;padding:0;font-family:'Inter',sans-serif}
 body{background:var(--bg);color:var(--text);display:flex;justify-content:center;align-items:center;height:100vh}
-.box{background:var(--card);padding:40px;border-radius:12px;box-shadow:0 4px 6px -1px rgba(0,0,0,0.1),0 2px 4px -1px rgba(0,0,0,0.06);width:100%;max-width:400px;border:1px solid var(--border)}
+.box{background:var(--card);padding:40px;border-radius:12px;box-shadow:0 4px 6px -1px rgba(0,0,0,0.1);width:100%;max-width:400px;border:1px solid var(--border)}
 .logo{font-size:24px;font-weight:700;color:var(--primary);margin-bottom:8px;text-align:center}
 .sub{color:var(--muted);margin-bottom:28px;font-size:14px;text-align:center}
 .ig{margin-bottom:20px;text-align:left}
@@ -486,24 +496,34 @@ let allTargets = [];
 let checkedTargets = new Map();
 
 async function saveTargets(){
-  const file = document.getElementById('targetsFile').files[0];
-  const paste = document.getElementById('targetsPaste').value;
-  const fd = new FormData();
-  if(file) fd.append('file', file);
-  fd.append('paste', paste);
-  const r = await fetch('/api/save-targets', {method:'POST', body:fd});
-  const d = await r.json();
-  document.getElementById('targetsInfo').innerText = d.message || '';
-  await loadTargetsList();
-  refreshStatus();
+  try {
+    const file = document.getElementById('targetsFile').files[0];
+    const paste = document.getElementById('targetsPaste').value;
+    const fd = new FormData();
+    if(file) fd.append('file', file);
+    fd.append('paste', paste);
+    const r = await fetch('/api/save-targets', {method:'POST', body:fd, cache: 'no-store'});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Server error');
+    
+    document.getElementById('targetsInfo').innerText = d.message || '';
+    await loadTargetsList();
+    refreshStatus();
+  } catch (err) {
+    alert('Error saving targets: ' + err.message);
+  }
 }
 
 async function loadTargetsList(){
-  const r = await fetch('/api/targets');
-  const d = await r.json();
-  allTargets = d.targets || [];
-  checkedTargets = new Map(Object.entries(d.checked || {}));
-  renderTargetsList();
+  try {
+    const r = await fetch('/api/targets', {cache: 'no-store'});
+    const d = await r.json();
+    allTargets = d.targets || [];
+    checkedTargets = new Map(Object.entries(d.checked || {}));
+    renderTargetsList();
+  } catch (err) {
+    console.error(err);
+  }
 }
 
 function getStatusBadge(status) {
@@ -578,17 +598,25 @@ function updatePhonesCount(){
 }
 
 async function loadPhones(){
-  const r = await fetch('/api/phones'); const d = await r.json();
-  document.getElementById('phonesInput').value = (d.phones || []).join('\n');
-  updatePhonesCount();
+  try {
+    const r = await fetch('/api/phones', {cache: 'no-store'}); const d = await r.json();
+    document.getElementById('phonesInput').value = (d.phones || []).join('\n');
+    updatePhonesCount();
+  } catch (err) { console.error(err); }
 }
 
 async function savePhones(){
-  const phones = document.getElementById('phonesInput').value.split('\n').map(s => s.trim()).filter(Boolean);
-  const r = await fetch('/api/save-phones', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({phones})});
-  const d = await r.json();
-  document.getElementById('phonesInfo').innerText = d.message || '';
-  updatePhonesCount();
+  try {
+    const phones = document.getElementById('phonesInput').value.split('\n').map(s => s.trim()).filter(Boolean);
+    const r = await fetch('/api/save-phones', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({phones}), cache: 'no-store'});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Server error');
+    
+    document.getElementById('phonesInfo').innerText = d.message || '';
+    updatePhonesCount();
+  } catch (err) {
+    alert('Error saving phones: ' + err.message);
+  }
 }
 
 document.getElementById('phonesInput').addEventListener('input', updatePhonesCount);
@@ -612,28 +640,37 @@ function updateTextsCount(){
 document.getElementById('textsInput')?.addEventListener('input', updateTextsCount);
 
 async function loadTexts(){
-  const r = await fetch('/api/texts'); const d = await r.json();
-  const texts = d.texts || [];
-  if(texts.length){
-    document.getElementById('textsInput').value = texts.join('\n');
-    document.getElementById('textsPreviewBox').style.display = 'block';
-  }
-  document.getElementById('textsCount').innerText = texts.length;
+  try {
+    const r = await fetch('/api/texts', {cache: 'no-store'}); const d = await r.json();
+    const texts = d.texts || [];
+    if(texts.length){
+      document.getElementById('textsInput').value = texts.join('\n');
+      document.getElementById('textsPreviewBox').style.display = 'block';
+    }
+    document.getElementById('textsCount').innerText = texts.length;
+  } catch (err) { console.error(err); }
 }
 
 async function saveTexts(){
-  const texts = document.getElementById('textsInput').value.split('\n').map(s => s.trim()).filter(Boolean);
-  const r = await fetch('/api/save-texts', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({texts})});
-  const d = await r.json();
-  document.getElementById('textsInfo').innerText = d.message || '';
+  try {
+    const texts = document.getElementById('textsInput').value.split('\n').map(s => s.trim()).filter(Boolean);
+    const r = await fetch('/api/save-texts', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({texts}), cache: 'no-store'});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Server error');
+    document.getElementById('textsInfo').innerText = d.message || '';
+  } catch (err) {
+    alert('Error saving texts: ' + err.message);
+  }
 }
 
 async function clearTexts(){
   if(!confirm('Clear all saved texts?')) return;
-  await fetch('/api/clear-texts', {method:'POST'});
-  document.getElementById('textsInput').value = '';
-  document.getElementById('textsPreviewBox').style.display = 'none';
-  document.getElementById('textsInfo').innerText = 'Texts cleared';
+  try {
+    await fetch('/api/clear-texts', {method:'POST'});
+    document.getElementById('textsInput').value = '';
+    document.getElementById('textsPreviewBox').style.display = 'none';
+    document.getElementById('textsInfo').innerText = 'Texts cleared';
+  } catch (err) { alert(err.message); }
 }
 
 async function startJob(){
@@ -649,11 +686,18 @@ async function startJob(){
     delay_between_rounds: parseInt(document.getElementById('delayBetweenRounds').value)||10,
     selected_targets: selected
   };
-  const r = await fetch('/api/start', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-  if(!r.ok){ const d = await r.json(); alert(d.error||'Error'); return; }
-  document.getElementById('btnStart').disabled = true;
-  document.getElementById('btnStop').disabled = false;
-  pollStatus();
+  
+  try {
+    const r = await fetch('/api/start', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const d = await r.json();
+    if(!r.ok) throw new Error(d.error || 'Error starting job');
+    
+    document.getElementById('btnStart').disabled = true;
+    document.getElementById('btnStop').disabled = false;
+    pollStatus();
+  } catch (err) {
+    alert(err.message);
+  }
 }
 
 async function stopJob(){
@@ -673,20 +717,22 @@ function downloadTermux(){ window.location.href = '/api/termux-script'; }
 function downloadSuccess(){ window.location.href = '/api/download-success'; }
 
 async function refreshStatus(){
-  const r = await fetch('/api/status'); const d = await r.json();
-  document.getElementById('sTotal').innerText = d.total || 0;
-  document.getElementById('sDone').innerText = d.done || 0;
-  document.getElementById('sSuccess').innerText = d.success || 0;
-  document.getElementById('sFailed').innerText = d.failed || 0;
-  document.getElementById('prog').style.width = (d.total ? Math.round((d.done / d.total)*100) : 0) + '%';
-  
-  let line = d.running ? '🟡 Running' : '⚪ Idle';
-  if(d.current_target) line += ' | ' + d.current_target;
-  if(d.started_at) line += ' | Started: ' + d.started_at;
-  document.getElementById('statusLine').innerText = line;
-  
-  document.getElementById('btnStart').disabled = !!d.running;
-  document.getElementById('btnStop').disabled = !d.running;
+  try {
+    const r = await fetch('/api/status', {cache: 'no-store'}); const d = await r.json();
+    document.getElementById('sTotal').innerText = d.total || 0;
+    document.getElementById('sDone').innerText = d.done || 0;
+    document.getElementById('sSuccess').innerText = d.success || 0;
+    document.getElementById('sFailed').innerText = d.failed || 0;
+    document.getElementById('prog').style.width = (d.total ? Math.round((d.done / d.total)*100) : 0) + '%';
+    
+    let line = d.running ? '🟡 Running' : '⚪ Idle';
+    if(d.current_target) line += ' | ' + d.current_target;
+    if(d.started_at) line += ' | Started: ' + d.started_at;
+    document.getElementById('statusLine').innerText = line;
+    
+    document.getElementById('btnStart').disabled = !!d.running;
+    document.getElementById('btnStop').disabled = !d.running;
+  } catch (err) { console.error(err); }
 }
 
 let pollTimer = null;
@@ -695,7 +741,7 @@ function pollStatus(){
   if(pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(async ()=>{
     await refreshStatus();
-    const r = await fetch('/api/status'); const d = await r.json();
+    const r = await fetch('/api/status', {cache: 'no-store'}); const d = await r.json();
     if(!d.running){
       clearInterval(pollTimer);
       document.getElementById('btnStart').disabled = false;
@@ -776,34 +822,36 @@ h1{font-size:24px;font-weight:700;margin-bottom:24px}
 
 <script>
 async function loadLogs(){
-  const r = await fetch('/api/logs'); const d = await r.json();
-  const logs = d.logs || [];
-  const totalTargets = logs.length;
-  const totalSent = logs.reduce((sum, l) => sum + (l.total_sent || 0), 0);
-  const totalOk = logs.reduce((sum, l) => sum + (l.total_ok || 0), 0);
+  try {
+    const r = await fetch('/api/logs', {cache: 'no-store'}); const d = await r.json();
+    const logs = d.logs || [];
+    const totalTargets = logs.length;
+    const totalSent = logs.reduce((sum, l) => sum + (l.total_sent || 0), 0);
+    const totalOk = logs.reduce((sum, l) => sum + (l.total_ok || 0), 0);
 
-  document.getElementById('logsInfo').innerHTML =
-    `<b>Routers Processed:</b> ${totalTargets} | <b>Total SMS:</b> ${totalSent} | <b style="color:var(--success)">OK:</b> ${totalOk} | <b style="color:var(--danger)">Failed:</b> ${totalSent - totalOk}`;
+    document.getElementById('logsInfo').innerHTML =
+      `<b>Routers Processed:</b> ${totalTargets} | <b>Total SMS:</b> ${totalSent} | <b style="color:var(--success)">OK:</b> ${totalOk} | <b style="color:var(--danger)">Failed:</b> ${totalSent - totalOk}`;
 
-  const container = document.getElementById('logsContainer');
-  if(!logs.length){
-    container.innerHTML = '<div class="empty">No operations logged yet. Run a job to populate this page.</div>';
-    return;
-  }
+    const container = document.getElementById('logsContainer');
+    if(!logs.length){
+      container.innerHTML = '<div class="empty">No operations logged yet. Run a job to populate this page.</div>';
+      return;
+    }
 
-  container.innerHTML = logs.map(log => {
-    let badgeClass = 'badge-ok';
-    if(log.total_ok === 0) badgeClass = 'badge-fail';
-    else if(log.total_ok < log.total_sent) badgeClass = 'badge-partial';
+    container.innerHTML = logs.map(log => {
+      let badgeClass = 'badge-ok';
+      if(log.total_ok === 0) badgeClass = 'badge-fail';
+      else if(log.total_ok < log.total_sent) badgeClass = 'badge-partial';
 
-    return `<div class="log-item">
-      <span class="seq">#${log.seq}</span>
-      <span class="target">${log.target}</span>
-      <span class="badge badge-connect">Connected</span>
-      <span class="badge ${badgeClass}">SMS: ${log.total_ok}/${log.total_sent}</span>
-      <span class="ts">${log.ts}</span>
-    </div>`;
-  }).join('');
+      return `<div class="log-item">
+        <span class="seq">#${log.seq}</span>
+        <span class="target">${log.target}</span>
+        <span class="badge badge-connect">Connected</span>
+        <span class="badge ${badgeClass}">SMS: ${log.total_ok}/${log.total_sent}</span>
+        <span class="ts">${log.ts}</span>
+      </div>`;
+    }).join('');
+  } catch (err) { console.error(err); }
 }
 
 async function clearLogs(){
@@ -849,17 +897,27 @@ def logout():
 # ---------- Targets ----------
 @app.route("/api/save-targets", methods=["POST"])
 def api_save_targets():
-    lines = []
-    f = request.files.get("file")
-    if f and f.filename:
-        content = f.read().decode("utf-8", errors="ignore")
-        lines.extend([l.strip() for l in content.splitlines() if l.strip()])
-    paste = request.form.get("paste", "")
-    if paste: lines.extend([l.strip() for l in paste.splitlines() if l.strip()])
-    cleaned = [normalize_target(l) for l in lines if normalize_target(l)]
-    cleaned = list(dict.fromkeys(cleaned))
-    with open(TARGETS_FILE, "w", encoding="utf-8") as fh: fh.write("\n".join(cleaned) + "\n")
-    return jsonify({"message": f"Saved {len(cleaned)} targets", "count": len(cleaned)})
+    try:
+        lines = []
+        f = request.files.get("file")
+        if f and f.filename:
+            content = f.read().decode("utf-8", errors="ignore")
+            lines.extend([l.strip() for l in content.splitlines() if l.strip()])
+        paste = request.form.get("paste", "")
+        if paste: lines.extend([l.strip() for l in paste.splitlines() if l.strip()])
+        
+        cleaned = []
+        for l in lines:
+            n = normalize_target(l)
+            if n: cleaned.append(n)
+        cleaned = list(dict.fromkeys(cleaned)) # remove duplicates
+        
+        with open(TARGETS_FILE, "w", encoding="utf-8") as fh: 
+            fh.write("\n".join(cleaned) + "\n")
+            
+        return jsonify({"message": f"Saved {len(cleaned)} targets", "count": len(cleaned)})
+    except Exception as e:
+        return jsonify({"error": f"Could not save targets: {str(e)}"}), 500
 
 @app.route("/api/targets")
 def api_targets():
@@ -872,11 +930,20 @@ def api_phones(): return jsonify({"phones": load_lines(PHONES_FILE)})
 
 @app.route("/api/save-phones", methods=["POST"])
 def api_save_phones():
-    data = request.json or {}
-    cleaned = [normalize_phone(p) for p in data.get("phones", []) if normalize_phone(p)]
-    cleaned = list(dict.fromkeys(cleaned))
-    with open(PHONES_FILE, "w", encoding="utf-8") as fh: fh.write("\n".join(cleaned) + "\n")
-    return jsonify({"message": f"Saved {len(cleaned)} phone(s)", "count": len(cleaned)})
+    try:
+        data = request.get_json(silent=True) or {}
+        cleaned = []
+        for p in data.get("phones", []):
+            n = normalize_phone(p)
+            if n: cleaned.append(n)
+        cleaned = list(dict.fromkeys(cleaned)) # remove duplicates
+        
+        with open(PHONES_FILE, "w", encoding="utf-8") as fh: 
+            fh.write("\n".join(cleaned) + "\n")
+            
+        return jsonify({"message": f"Saved {len(cleaned)} phone(s)", "count": len(cleaned)})
+    except Exception as e:
+        return jsonify({"error": f"Could not save phones: {str(e)}"}), 500
 
 # ---------- Texts ----------
 @app.route("/api/texts")
@@ -884,10 +951,14 @@ def api_texts(): return jsonify({"texts": load_lines(TEXTS_FILE)})
 
 @app.route("/api/save-texts", methods=["POST"])
 def api_save_texts():
-    data = request.json or {}
-    cleaned = [t.strip() for t in data.get("texts", []) if t and t.strip()]
-    with open(TEXTS_FILE, "w", encoding="utf-8") as fh: fh.write("\n".join(cleaned) + "\n")
-    return jsonify({"message": f"Saved {len(cleaned)} text(s)", "count": len(cleaned)})
+    try:
+        data = request.get_json(silent=True) or {}
+        cleaned = [t.strip() for t in data.get("texts", []) if t and t.strip()]
+        with open(TEXTS_FILE, "w", encoding="utf-8") as fh: 
+            fh.write("\n".join(cleaned) + "\n")
+        return jsonify({"message": f"Saved {len(cleaned)} text(s)", "count": len(cleaned)})
+    except Exception as e:
+        return jsonify({"error": f"Could not save texts: {str(e)}"}), 500
 
 @app.route("/api/clear-texts", methods=["POST"])
 def api_clear_texts():
@@ -902,7 +973,7 @@ def api_logs():
         target = op.get("target")
         if not target: continue
         if target not in grouped:
-            grouped[target] = {"target": target, "seq": op.get("seq"), "mode": op.get("mode"), "ts": op.get("ts"), "total_sent": 0, "total_ok": 0}
+            grouped[target] = {"target": target, "seq": op.get("seq"), "ts": op.get("ts"), "total_sent": 0, "total_ok": 0}
         grouped[target]["ts"] = op.get("ts")
         grouped[target]["total_sent"] += 1
         if op.get("ok"): grouped[target]["total_ok"] += 1
@@ -925,25 +996,37 @@ def api_export_logs():
 @app.route("/api/start", methods=["POST"])
 def api_start():
     if current_job.get("running"): return jsonify({"error": "A job is already running"}), 400
-    data = request.json or {}
-    phones = [normalize_phone(p) for p in data.get("phones", []) if normalize_phone(p)]
-    phones = list(dict.fromkeys(phones))
-    if not phones: return jsonify({"error": "Phone numbers required"}), 400
-    with open(PHONES_FILE, "w", encoding="utf-8") as fh: fh.write("\n".join(phones) + "\n")
-    if not os.path.exists(TARGETS_FILE) or not load_lines(TARGETS_FILE): return jsonify({"error": "No targets found."}), 400
+    
+    try:
+        data = request.get_json(silent=True) or {}
+        phones = []
+        for p in data.get("phones", []):
+            n = normalize_phone(p)
+            if n: phones.append(n)
+        phones = list(dict.fromkeys(phones))
+        
+        if not phones: return jsonify({"error": "Phone numbers required"}), 400
+        
+        with open(PHONES_FILE, "w", encoding="utf-8") as fh: 
+            fh.write("\n".join(phones) + "\n")
+            
+        if not os.path.exists(TARGETS_FILE) or not load_lines(TARGETS_FILE): 
+            return jsonify({"error": "No targets found. Please save targets first."}), 400
 
-    rounds = max(1, int(data.get("rounds", 10)))
-    delay_between_routers = max(1, int(data.get("delay_between_routers", 5)))
-    delay_between_rounds = max(1, int(data.get("delay_between_rounds", 10)))
-    selected_targets = data.get("selected_targets", None)
+        rounds = max(1, int(data.get("rounds", 10)))
+        delay_between_routers = max(1, int(data.get("delay_between_routers", 5)))
+        delay_between_rounds = max(1, int(data.get("delay_between_rounds", 10)))
+        selected_targets = data.get("selected_targets", None)
 
-    t = threading.Thread(
-        target=run_round_robin_job,
-        args=(rounds, delay_between_routers, delay_between_rounds, selected_targets),
-        daemon=True
-    )
-    t.start()
-    return jsonify({"status": "started"})
+        t = threading.Thread(
+            target=run_round_robin_job,
+            args=(rounds, delay_between_routers, delay_between_rounds, selected_targets),
+            daemon=True
+        )
+        t.start()
+        return jsonify({"status": "started"})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route("/api/stop", methods=["POST"])
 def api_stop():
