@@ -2,9 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 As3ad Platform - Router SMS Tester
-Sends SMS through each router (numbered or from a text file).
-Phone numbers are split into batches of N (default 5) with a delay
-between batches to avoid carrier blocking.
+Sends SMS through each router in batches, logging each batch in real-time.
 """
 
 import os
@@ -241,14 +239,11 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
                        phones_per_batch, batch_delay_min, batch_delay_max,
                        stop_event):
     """
-    Process one router.
-    Phones are split into batches of `phones_per_batch`.
-    A delay of batch_delay_min..batch_delay_max seconds is applied
-    between consecutive batches (not after the last one).
+    Process one router. Sends batches and logs each batch immediately.
     """
     full = normalize_target(target)
     if not full:
-        return full, False, "INVALID TARGET", None
+        return full, False, "INVALID TARGET"
 
     host, port = full.split(":")
     session = requests.Session()
@@ -256,12 +251,12 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
 
     protocol, stok = router_login(session, host, port)
     if not stok:
-        return full, False, "LOGIN FAIL", None
+        return full, False, "LOGIN FAIL"
 
     if not enable_sms_gateway(session, protocol, host, port, stok):
         time.sleep(1)
         if not enable_sms_gateway(session, protocol, host, port, stok):
-            return full, False, "GATEWAY FAIL", None
+            return full, False, "GATEWAY FAIL"
 
     time.sleep(1.5)
 
@@ -284,19 +279,24 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
     # Split phones into batches
     phones_per_batch = max(1, phones_per_batch)
     batches = [phones[i:i+phones_per_batch] for i in range(0, len(phones), phones_per_batch)]
+    
+    total_success = 0
+    total_sends = 0
 
-    results = []
     for i, text in enumerate(round_texts):
         if stop_event.is_set():
             break
         for batch_idx, batch in enumerate(batches):
             if stop_event.is_set():
                 break
+                
+            # Process a single batch
+            batch_results = []
             for phone in batch:
                 if stop_event.is_set():
                     break
                 ok, _ = send_sms(session, protocol, host, port, phone, text)
-                results.append({
+                batch_results.append({
                     "phone": phone,
                     "text": text,
                     "ok": bool(ok),
@@ -304,30 +304,42 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
                     "batch": batch_idx + 1,
                 })
                 time.sleep(0.5)
-            # Delay between batches (skip after the last batch)
+                
+            # --- REAL-TIME LOGGING ---
+            # Log this specific batch immediately so the user sees it in /logs
+            op = {
+                "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "target": full,
+                "seq": seq_num,
+                "mode": mode,
+                "round": i + 1,
+                "batch": batch_idx + 1,
+                "total_batches": len(batches),
+                "results": batch_results,
+            }
+            append_operation(op)
+
+            # Update current job status so the dashboard shows "Batch X/Y"
+            with job_lock:
+                current_job["current_target"] = f"{full} (Batch {batch_idx+1}/{len(batches)})"
+                save_json(JOB_STATUS_FILE, current_job)
+            # -------------------------
+
+            # Calculate totals
+            total_success += sum(1 for r in batch_results if r["ok"])
+            total_sends += len(batch_results)
+
+            # Delay between batches
             if batch_idx < len(batches) - 1 and not stop_event.is_set():
                 time.sleep(random.uniform(batch_delay_min, batch_delay_max))
-        # Delay between rounds (skip after the last round)
+                
+        # Delay between rounds
         if i < len(round_texts) - 1 and not stop_event.is_set():
             time.sleep(random.uniform(delay_min, delay_max))
 
-    success_sends = sum(1 for r in results if r["ok"])
-    total_sends = len(results)
-
-    op = {
-        "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "target": full,
-        "seq": seq_num,
-        "mode": mode,
-        "batches": len(batches),
-        "phones_per_batch": phones_per_batch,
-        "results": results,
-    }
-    append_operation(op)
-
-    if success_sends > 0:
-        return full, True, f"SENT {success_sends}/{total_sends} (id={seq_num})", op
-    return full, False, "SMS FAIL", op
+    if total_success > 0:
+        return full, True, f"SENT {total_success}/{total_sends} (id={seq_num})"
+    return full, False, "SMS FAIL"
 
 # ====================== Job Runner ======================
 
@@ -339,23 +351,24 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max,
     texts_list = load_lines(TEXTS_FILE)
 
     stop_event = threading.Event()
-    current_job.update({
-        "stop_requested": False,
-        "running": True,
-        "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "phones": phones,
-        "messages_per_ip": messages_per_ip,
-        "workers": workers,
-        "delay_min": delay_min,
-        "delay_max": delay_max,
-        "phones_per_batch": phones_per_batch,
-        "batch_delay_min": batch_delay_min,
-        "batch_delay_max": batch_delay_max,
-        "done": 0,
-        "success": 0,
-        "failed": 0,
-        "mode": "text" if texts_list else "number",
-    })
+    with job_lock:
+        current_job.update({
+            "stop_requested": False,
+            "running": True,
+            "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "phones": phones,
+            "messages_per_ip": messages_per_ip,
+            "workers": workers,
+            "delay_min": delay_min,
+            "delay_max": delay_max,
+            "phones_per_batch": phones_per_batch,
+            "batch_delay_min": batch_delay_min,
+            "batch_delay_max": batch_delay_max,
+            "done": 0,
+            "success": 0,
+            "failed": 0,
+            "mode": "text" if texts_list else "number",
+        })
 
     all_targets = load_lines(TARGETS_FILE)
 
@@ -382,21 +395,28 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max,
             continue
         remaining.append(t)
 
-    current_job["total"] = len(remaining)
-    save_json(JOB_STATUS_FILE, current_job)
+    with job_lock:
+        current_job["total"] = len(remaining)
+        save_json(JOB_STATUS_FILE, current_job)
 
     if not remaining:
-        current_job["running"] = False
-        save_json(JOB_STATUS_FILE, current_job)
+        with job_lock:
+            current_job["running"] = False
+            save_json(JOB_STATUS_FILE, current_job)
         return
 
     def worker_wrapper(target):
         if current_job.get("stop_requested"):
             stop_event.set()
             return None
-        current_job["current_target"] = target
+        
+        with job_lock:
+            current_job["current_target"] = target
+            save_json(JOB_STATUS_FILE, current_job)
+            
         key = normalize_target(target)
         seq_num = seq_map.get(key, 0)
+        
         return process_one_target(
             target, seq_num, phones, messages_per_ip,
             delay_min, delay_max, texts_list,
@@ -414,21 +434,25 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max,
                 result = future.result()
                 if result is None:
                     continue
-                target, ok, msg, op = result
+                target, ok, msg = result
                 append_line(CHECKED_FILE, target)
-                current_job["done"] += 1
-                if ok:
-                    current_job["success"] += 1
-                    append_line(SUCCESS_FILE, f"{target} | {msg}")
-                else:
-                    current_job["failed"] += 1
-                save_json(JOB_STATUS_FILE, current_job)
+                
+                with job_lock:
+                    current_job["done"] += 1
+                    if ok:
+                        current_job["success"] += 1
+                        append_line(SUCCESS_FILE, f"{target} | {msg}")
+                    else:
+                        current_job["failed"] += 1
+                    save_json(JOB_STATUS_FILE, current_job)
     except Exception as e:
-        current_job["current_target"] = f"ERROR: {e}"
+        with job_lock:
+            current_job["current_target"] = f"ERROR: {e}"
     finally:
-        current_job["running"] = False
-        current_job["current_target"] = ""
-        save_json(JOB_STATUS_FILE, current_job)
+        with job_lock:
+            current_job["running"] = False
+            current_job["current_target"] = ""
+            save_json(JOB_STATUS_FILE, current_job)
 
 # ====================== UI ======================
 
@@ -647,16 +671,16 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
       <div class="fg">
         <label>Delay between batches (seconds)</label>
         <div style="display:flex;gap:8px">
-          <input type="number" id="batchDelayMin" value="10" min="1" max="300" placeholder="min">
-          <input type="number" id="batchDelayMax" value="20" min="1" max="300" placeholder="max">
+          <input type="number" id="batchDelayMin" value="10" min="1" max="300" placeholder="min sec">
+          <input type="number" id="batchDelayMax" value="20" min="1" max="300" placeholder="max sec">
         </div>
       </div>
     </div>
     <div class="fg">
       <label>Delay between rounds (if messages per router &gt; 1) (seconds)</label>
       <div style="display:flex;gap:8px">
-        <input type="number" id="delayMin" value="8" min="3" max="60" placeholder="min">
-        <input type="number" id="delayMax" value="18" min="5" max="90" placeholder="max">
+        <input type="number" id="delayMin" value="8" min="3" max="60" placeholder="min sec">
+        <input type="number" id="delayMax" value="18" min="5" max="90" placeholder="max sec">
       </div>
     </div>
     <div class="batch-hint">
@@ -1035,7 +1059,7 @@ h1{font-size:24px;font-weight:900;margin-bottom:18px}
   <h1>📋 Operations Log</h1>
   <div class="info">
     Every router processed is listed here — showing the exact text sent, to which phone number,
-    in which batch, and its status.
+    in which batch, and its status. This page updates live.
   </div>
 
   <div class="btns">
@@ -1051,6 +1075,8 @@ h1{font-size:24px;font-weight:900;margin-bottom:18px}
 </div>
 
 <script>
+let pollInterval = null;
+
 async function loadLogs(){
   const r = await fetch('/api/logs');
   const d = await r.json();
@@ -1073,8 +1099,22 @@ async function loadLogs(){
     return;
   }
 
-  container.innerHTML = logs.map(log => {
-    const results = log.results || [];
+  // Group logs by target in JS to display them nicely as each batch finishes
+  const groupedLogs = {};
+  logs.forEach(log => {
+    if(!groupedLogs[log.target]) {
+      groupedLogs[log.target] = { ...log, allResults: [], completedBatches: new Set() };
+    }
+    groupedLogs[log.target].ts = log.ts; // latest timestamp
+    groupedLogs[log.target].allResults.push(...(log.results || []));
+    groupedLogs[log.target].completedBatches.add(log.batch);
+    if(log.total_batches) groupedLogs[log.target].total_batches = log.total_batches;
+  });
+
+  const displayLogs = Object.values(groupedLogs).sort((a, b) => b.ts.localeCompare(a.ts));
+
+  container.innerHTML = displayLogs.map(log => {
+    const results = log.allResults || [];
     const okCount = results.filter(r => r.ok).length;
     const total = results.length;
     let statusClass = 'status-ok';
@@ -1083,7 +1123,7 @@ async function loadLogs(){
 
     const modeClass = log.mode === 'text' ? 'mode-text' : 'mode-number';
     const modeLabel = log.mode === 'text' ? 'Text' : 'Number';
-    const batchInfo = log.batches ? `${log.batches}×${log.phones_per_batch || ''}` : '';
+    const batchInfo = log.total_batches ? `${log.completedBatches.size}/${log.total_batches}` : '';
 
     const rows = results.map(r =>
       `<tr>
@@ -1131,7 +1171,14 @@ async function clearLogs(){
 
 function exportLogs(){ window.location.href = '/api/export-logs'; }
 
-loadLogs();
+// Auto-refresh logs every 3 seconds
+function startPolling(){
+  loadLogs();
+  if(pollInterval) clearInterval(pollInterval);
+  pollInterval = setInterval(loadLogs, 3000);
+}
+
+startPolling();
 </script>
 </body>
 </html>
@@ -1235,7 +1282,41 @@ def api_clear_texts():
 
 @app.route("/api/logs")
 def api_logs():
-    return jsonify({"logs": load_operations()})
+    ops = load_operations()
+    grouped = {}
+    for op in ops:
+        target = op.get("target")
+        if not target: continue
+        
+        if target not in grouped:
+            grouped[target] = {
+                "target": target,
+                "seq": op.get("seq"),
+                "mode": op.get("mode"),
+                "ts": op.get("ts"),
+                "total_batches": op.get("total_batches", 1),
+                "batches_completed": set(),
+                "results": []
+            }
+        
+        # Update latest info
+        grouped[target]["ts"] = op.get("ts")
+        grouped[target]["mode"] = op.get("mode")
+        grouped[target]["total_batches"] = max(grouped[target]["total_batches"], op.get("total_batches", 1))
+        
+        # Add batch info
+        if "batch" in op:
+            grouped[target]["batches_completed"].add(op["batch"])
+            
+        grouped[target]["results"].extend(op.get("results", []))
+
+    result = []
+    for t, g in grouped.items():
+        g["batches_completed"] = len(g["batches_completed"])
+        result.append(g)
+        
+    result.sort(key=lambda x: x["ts"] or "", reverse=True)
+    return jsonify({"logs": result})
 
 @app.route("/api/clear-logs", methods=["POST"])
 def api_clear_logs():
@@ -1501,16 +1582,22 @@ def process(target, seq_num):
     total = 0
     for i, text in enumerate(round_texts):
         for batch_idx, batch in enumerate(batches):
+            batch_ok = 0
             for phone in batch:
                 total += 1
-                if send_sms(s, proto, host, port, phone, text): ok_c += 1
+                if send_sms(s, proto, host, port, phone, text):
+                    ok_c += 1
+                    batch_ok += 1
                 time.sleep(0.5)
+            
+            # Print progress after every batch
+            print(f"  #{{seq_num}} {{full}} | Batch {{batch_idx+1}}/{{len(batches)}} -> {{batch_ok}}/{{len(batch)}} OK")
+            
             if batch_idx < len(batches) - 1:
                 time.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
         if i < len(round_texts) - 1:
             time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
-    print(f"  #{{seq_num}} {{full}} [{{mode}}] [{{len(batches)}} batches] -> {{ok_c}}/{{total}}")
     if ok_c > 0: return full, True, f"SENT {{ok_c}}/{{total}} (id={{seq_num}})"
     return full, False, "SMS FAIL"
 
