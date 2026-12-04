@@ -2,15 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 As3ad Platform - Router SMS Tester
-Sends numbered SMS (or custom texts) through each router so you can
-identify which router is working and which is not.
-
-Features:
-  • Multiple recipient phone numbers (paste or upload file)
-  • Optional message text file (if provided → random text per router;
-    if absent → the router's sequence number is sent)
-  • Operations log page showing exactly what each router sent and to whom
-  • Export of currently selected targets
+Sends SMS through each router (numbered or from a text file).
+Phone numbers are split into batches of N (default 5) with a delay
+between batches to avoid carrier blocking.
 """
 
 import os
@@ -62,8 +56,11 @@ current_job = {
     "workers": 4,
     "delay_min": 8,
     "delay_max": 18,
+    "phones_per_batch": 5,
+    "batch_delay_min": 10,
+    "batch_delay_max": 20,
     "phones": [],
-    "mode": "number",   # "number" or "text"
+    "mode": "number",
 }
 
 # ====================== Helpers ======================
@@ -240,12 +237,14 @@ def send_sms(session, protocol, host, port, phone, text):
         return False, str(e)[:120]
 
 def process_one_target(target, seq_num, phones, messages_per_ip,
-                       delay_min, delay_max, texts_list, stop_event):
+                       delay_min, delay_max, texts_list,
+                       phones_per_batch, batch_delay_min, batch_delay_max,
+                       stop_event):
     """
     Process one router.
-    - If texts_list is not empty: send a random text from it.
-    - Otherwise: send the router's sequence number.
-    Returns (target, ok, msg, operation_dict_or_None).
+    Phones are split into batches of `phones_per_batch`.
+    A delay of batch_delay_min..batch_delay_max seconds is applied
+    between consecutive batches (not after the last one).
     """
     full = normalize_target(target)
     if not full:
@@ -266,7 +265,7 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
 
     time.sleep(1.5)
 
-    # Decide the text for each round
+    # Determine texts for each round
     mode = "text" if texts_list else "number"
     round_texts = []
     for i in range(messages_per_ip):
@@ -282,21 +281,35 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
             else:
                 round_texts.append(f"{seq_num}-{i+1}")
 
-    # Send to every phone, for every round
+    # Split phones into batches
+    phones_per_batch = max(1, phones_per_batch)
+    batches = [phones[i:i+phones_per_batch] for i in range(0, len(phones), phones_per_batch)]
+
     results = []
     for i, text in enumerate(round_texts):
         if stop_event.is_set():
             break
-        for phone in phones:
-            ok, _ = send_sms(session, protocol, host, port, phone, text)
-            results.append({
-                "phone": phone,
-                "text": text,
-                "ok": bool(ok),
-                "round": i + 1,
-            })
-            time.sleep(0.5)
-        time.sleep(random.uniform(delay_min, delay_max))
+        for batch_idx, batch in enumerate(batches):
+            if stop_event.is_set():
+                break
+            for phone in batch:
+                if stop_event.is_set():
+                    break
+                ok, _ = send_sms(session, protocol, host, port, phone, text)
+                results.append({
+                    "phone": phone,
+                    "text": text,
+                    "ok": bool(ok),
+                    "round": i + 1,
+                    "batch": batch_idx + 1,
+                })
+                time.sleep(0.5)
+            # Delay between batches (skip after the last batch)
+            if batch_idx < len(batches) - 1 and not stop_event.is_set():
+                time.sleep(random.uniform(batch_delay_min, batch_delay_max))
+        # Delay between rounds (skip after the last round)
+        if i < len(round_texts) - 1 and not stop_event.is_set():
+            time.sleep(random.uniform(delay_min, delay_max))
 
     success_sends = sum(1 for r in results if r["ok"])
     total_sends = len(results)
@@ -306,6 +319,8 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
         "target": full,
         "seq": seq_num,
         "mode": mode,
+        "batches": len(batches),
+        "phones_per_batch": phones_per_batch,
         "results": results,
     }
     append_operation(op)
@@ -316,10 +331,11 @@ def process_one_target(target, seq_num, phones, messages_per_ip,
 
 # ====================== Job Runner ======================
 
-def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_targets=None):
+def run_job(phones, messages_per_ip, workers, delay_min, delay_max,
+            phones_per_batch, batch_delay_min, batch_delay_max,
+            selected_targets=None):
     global current_job
 
-    # Load texts file (empty list = use sequence numbers)
     texts_list = load_lines(TEXTS_FILE)
 
     stop_event = threading.Event()
@@ -332,6 +348,9 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_tar
         "workers": workers,
         "delay_min": delay_min,
         "delay_max": delay_max,
+        "phones_per_batch": phones_per_batch,
+        "batch_delay_min": batch_delay_min,
+        "batch_delay_max": batch_delay_max,
         "done": 0,
         "success": 0,
         "failed": 0,
@@ -380,7 +399,9 @@ def run_job(phones, messages_per_ip, workers, delay_min, delay_max, selected_tar
         seq_num = seq_map.get(key, 0)
         return process_one_target(
             target, seq_num, phones, messages_per_ip,
-            delay_min, delay_max, texts_list, stop_event
+            delay_min, delay_max, texts_list,
+            phones_per_batch, batch_delay_min, batch_delay_max,
+            stop_event
         )
 
     try:
@@ -510,6 +531,8 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
 .mode-badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:900;margin-left:8px}
 .mode-number{background:rgba(0,240,255,.15);color:var(--primary);border:1px solid rgba(0,240,255,.35)}
 .mode-text{background:rgba(16,185,129,.15);color:var(--success);border:1px solid rgba(16,185,129,.35)}
+.batch-hint{background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.3);border-radius:10px;padding:12px;font-size:13px;line-height:1.7;margin-top:8px}
+.batch-hint b{color:var(--warning)}
 @media(max-width:700px){.row,.stat{grid-template-columns:1fr 1fr}.stat{grid-template-columns:1fr 1fr}}
 </style>
 </head>
@@ -526,8 +549,9 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
   <h1>Router SMS Tester</h1>
 
   <div class="info">
-    Each router sends a numbered SMS (or a custom text) to <b>every</b> phone in your list.
-    Open the <a href="/logs">Operations Log</a> to see exactly what each router sent.
+    Each router sends a numbered SMS (or a custom text) to <b>every</b> phone in your list,
+    <b>split into small batches</b> to avoid carrier blocking.
+    Open the <a href="/logs">Operations Log</a> to see exactly what was sent.
   </div>
 
   <div class="stat">
@@ -579,7 +603,7 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
     <div class="phones-count">Currently: <b id="phonesCount">0</b> phone number(s)</div>
   </div>
 
-  <!-- 3. Texts (optional) -->
+  <!-- 3. Texts -->
   <div class="card">
     <div class="card-title">3) Message Text File (Optional)</div>
     <div class="fg">
@@ -598,8 +622,7 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
     <div class="info" style="margin-top:14px;margin-bottom:0">
       <b>Mode:</b> <span id="currentMode" class="mode-badge mode-number">Number</span><br>
       <b>If a text file is loaded</b> → each router sends a <u>random text</u> from it.<br>
-      <b>If no text file</b> → each router sends its <b>sequence number</b>.<br>
-      Either way, the exact text sent is recorded on the <a href="/logs">Operations Log</a> page.
+      <b>If no text file</b> → each router sends its <b>sequence number</b>.
     </div>
   </div>
 
@@ -616,12 +639,30 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
         <input type="number" id="workers" value="4" min="1" max="8">
       </div>
     </div>
+    <div class="row">
+      <div class="fg">
+        <label>Phones per batch</label>
+        <input type="number" id="phonesPerBatch" value="5" min="1" max="50">
+      </div>
+      <div class="fg">
+        <label>Delay between batches (seconds)</label>
+        <div style="display:flex;gap:8px">
+          <input type="number" id="batchDelayMin" value="10" min="1" max="300" placeholder="min">
+          <input type="number" id="batchDelayMax" value="20" min="1" max="300" placeholder="max">
+        </div>
+      </div>
+    </div>
     <div class="fg">
-      <label>Delay between message cycles (seconds)</label>
+      <label>Delay between rounds (if messages per router &gt; 1) (seconds)</label>
       <div style="display:flex;gap:8px">
         <input type="number" id="delayMin" value="8" min="3" max="60" placeholder="min">
         <input type="number" id="delayMax" value="18" min="5" max="90" placeholder="max">
       </div>
+    </div>
+    <div class="batch-hint">
+      <b>ℹ How batching works:</b>
+      With <b>50 phones</b> and <b>5 per batch</b> → each router sends 5 SMS, waits, sends 5 more, waits…
+      until all 50 are done. This protects the router from being blocked by the carrier.
     </div>
   </div>
 
@@ -852,6 +893,9 @@ async function startJob(){
     workers: parseInt(document.getElementById('workers').value)||4,
     delay_min: parseInt(document.getElementById('delayMin').value)||8,
     delay_max: parseInt(document.getElementById('delayMax').value)||18,
+    phones_per_batch: parseInt(document.getElementById('phonesPerBatch').value)||5,
+    batch_delay_min: parseInt(document.getElementById('batchDelayMin').value)||10,
+    batch_delay_max: parseInt(document.getElementById('batchDelayMax').value)||20,
     selected_targets: selected
   };
   const r = await fetch('/api/start', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
@@ -891,6 +935,7 @@ async function refreshStatus(){
   if(d.current_target) line += ' | ' + d.current_target;
   if(d.started_at) line += ' | Started: ' + d.started_at;
   if(d.mode) line += ' | Mode: ' + d.mode;
+  if(d.phones_per_batch) line += ' | Batch: ' + d.phones_per_batch;
   document.getElementById('statusLine').innerText = line;
   document.getElementById('btnStart').disabled = !!d.running;
   document.getElementById('btnStop').disabled = !d.running;
@@ -966,6 +1011,7 @@ h1{font-size:24px;font-weight:900;margin-bottom:18px}
 .status-ok{background:rgba(16,185,129,.15);color:var(--success);border:1px solid rgba(16,185,129,.35)}
 .status-partial{background:rgba(245,158,11,.15);color:var(--warning);border:1px solid rgba(245,158,11,.35)}
 .status-fail{background:rgba(244,63,94,.15);color:var(--danger);border:1px solid rgba(244,63,94,.35)}
+.batch-badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:11px;font-weight:900;background:rgba(148,163,184,.15);color:#94a3b8;border:1px solid rgba(148,163,184,.3)}
 .results-table{width:100%;border-collapse:collapse;font-size:13px}
 .results-table th{background:rgba(0,0,0,.3);text-align:left;padding:10px 18px;font-size:12px;color:var(--muted);font-weight:800;border-bottom:1px solid var(--border)}
 .results-table td{padding:10px 18px;border-bottom:1px solid rgba(30,41,59,.5);font-family:monospace}
@@ -988,7 +1034,8 @@ h1{font-size:24px;font-weight:900;margin-bottom:18px}
 <div class="wrap">
   <h1>📋 Operations Log</h1>
   <div class="info">
-    Every router processed is listed here — showing the exact text sent, to which phone number, and its status.
+    Every router processed is listed here — showing the exact text sent, to which phone number,
+    in which batch, and its status.
   </div>
 
   <div class="btns">
@@ -1017,7 +1064,7 @@ async function loadLogs(){
   document.getElementById('logsInfo').innerHTML =
     `<b>Total:</b> ${totalTargets} router(s) processed | ` +
     `<b>Sends:</b> ${totalSends} | ` +
-    `<b class="ok" style="color:var(--success)">✅ OK:</b> ${totalOk} | ` +
+    `<b style="color:var(--success)">✅ OK:</b> ${totalOk} | ` +
     `<b style="color:var(--danger)">❌ Failed:</b> ${totalSends - totalOk}`;
 
   const container = document.getElementById('logsContainer');
@@ -1036,11 +1083,13 @@ async function loadLogs(){
 
     const modeClass = log.mode === 'text' ? 'mode-text' : 'mode-number';
     const modeLabel = log.mode === 'text' ? 'Text' : 'Number';
+    const batchInfo = log.batches ? `${log.batches}×${log.phones_per_batch || ''}` : '';
 
     const rows = results.map(r =>
       `<tr>
         <td>${r.phone}</td>
         <td class="text-cell">${r.text !== undefined ? '“' + escapeHtml(r.text) + '”' : '-'}</td>
+        <td>${r.batch || 1}</td>
         <td>${r.round || 1}</td>
         <td class="${r.ok ? 'ok' : 'fail'}">${r.ok ? '✅ OK' : '❌ FAIL'}</td>
       </tr>`
@@ -1051,12 +1100,13 @@ async function loadLogs(){
         <span class="seq">#${log.seq}</span>
         <span class="target">${log.target}</span>
         <span class="mode-badge ${modeClass}">${modeLabel}</span>
+        ${batchInfo ? `<span class="batch-badge">📦 ${batchInfo}</span>` : ''}
         <span class="status-badge ${statusClass}">${okCount}/${total} OK</span>
         <span class="ts">${log.ts}</span>
       </summary>
       <table class="results-table">
         <thead>
-          <tr><th>Phone</th><th>Text Sent</th><th>Round</th><th>Status</th></tr>
+          <tr><th>Phone</th><th>Text Sent</th><th>Batch</th><th>Round</th><th>Status</th></tr>
         </thead>
         <tbody>${rows}</tbody>
       </table>
@@ -1228,19 +1278,30 @@ def api_start():
     if not os.path.exists(TARGETS_FILE) or not load_lines(TARGETS_FILE):
         return jsonify({"error": "No targets found. Please save targets first"}), 400
 
-    messages_per_ip = max(1, min(20, int(data.get("messages_per_ip", 1))))
-    workers = max(1, min(8, int(data.get("workers", 4))))
-    delay_min = max(3, int(data.get("delay_min", 8)))
-    delay_max = max(delay_min + 1, int(data.get("delay_max", 18)))
-    selected_targets = data.get("selected_targets", None)
+    messages_per_ip   = max(1, min(20, int(data.get("messages_per_ip", 1))))
+    workers           = max(1, min(8,  int(data.get("workers", 4))))
+    delay_min         = max(3,          int(data.get("delay_min", 8)))
+    delay_max         = max(delay_min + 1, int(data.get("delay_max", 18)))
+    phones_per_batch  = max(1, min(50, int(data.get("phones_per_batch", 5))))
+    batch_delay_min   = max(1,          int(data.get("batch_delay_min", 10)))
+    batch_delay_max   = max(batch_delay_min + 1, int(data.get("batch_delay_max", 20)))
+    selected_targets  = data.get("selected_targets", None)
 
     t = threading.Thread(
         target=run_job,
-        args=(phones, messages_per_ip, workers, delay_min, delay_max, selected_targets),
+        args=(
+            phones, messages_per_ip, workers, delay_min, delay_max,
+            phones_per_batch, batch_delay_min, batch_delay_max,
+            selected_targets
+        ),
         daemon=True
     )
     t.start()
-    return jsonify({"status": "started", "phones": len(phones)})
+    return jsonify({
+        "status": "started",
+        "phones": len(phones),
+        "phones_per_batch": phones_per_batch,
+    })
 
 @app.route("/api/stop", methods=["POST"])
 def api_stop():
@@ -1296,6 +1357,9 @@ def api_termux_script():
     workers = current_job.get("workers", 4)
     dmin = current_job.get("delay_min", 8)
     dmax = current_job.get("delay_max", 18)
+    ppb = current_job.get("phones_per_batch", 5)
+    bdmin = current_job.get("batch_delay_min", 10)
+    bdmax = current_job.get("batch_delay_max", 20)
 
     script = f'''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
@@ -1317,6 +1381,9 @@ MSG_PER_IP = {msg_per}
 WORKERS = {workers}
 DELAY_MIN = {dmin}
 DELAY_MAX = {dmax}
+PHONES_PER_BATCH = {ppb}
+BATCH_DELAY_MIN = {bdmin}
+BATCH_DELAY_MAX = {bdmax}
 ROUTER_USER = "admin"
 ROUTER_PASS = "admin"
 SMS_USER = "smsuser"
@@ -1428,16 +1495,22 @@ def process(target, seq_num):
         else:
             round_texts.append(str(seq_num) if MSG_PER_IP == 1 else f"{{seq_num}}-{{i+1}}")
 
+    batches = [PHONES[i:i+PHONES_PER_BATCH] for i in range(0, len(PHONES), PHONES_PER_BATCH)]
+
     ok_c = 0
     total = 0
-    for text in round_texts:
-        for phone in PHONES:
-            total += 1
-            if send_sms(s, proto, host, port, phone, text): ok_c += 1
-            time.sleep(0.5)
-        time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
+    for i, text in enumerate(round_texts):
+        for batch_idx, batch in enumerate(batches):
+            for phone in batch:
+                total += 1
+                if send_sms(s, proto, host, port, phone, text): ok_c += 1
+                time.sleep(0.5)
+            if batch_idx < len(batches) - 1:
+                time.sleep(random.uniform(BATCH_DELAY_MIN, BATCH_DELAY_MAX))
+        if i < len(round_texts) - 1:
+            time.sleep(random.uniform(DELAY_MIN, DELAY_MAX))
 
-    print(f"  #{{seq_num}} {{full}} [{{mode}}] -> {{ok_c}}/{{total}}")
+    print(f"  #{{seq_num}} {{full}} [{{mode}}] [{{len(batches)}} batches] -> {{ok_c}}/{{total}}")
     if ok_c > 0: return full, True, f"SENT {{ok_c}}/{{total}} (id={{seq_num}})"
     return full, False, "SMS FAIL"
 
@@ -1454,7 +1527,7 @@ def main():
     rem = [t for t in all_t if normalize(t) not in done]
     mode = "TEXT ({{}} texts)".format(len(TEXTS)) if TEXTS else "NUMBER"
     print(f"Total: {{len(all_t)}} | Done: {{len(done)}} | Remaining: {{len(rem)}}")
-    print(f"Phones: {{len(PHONES)}} | Msg/ip: {{MSG_PER_IP}} | Mode: {{mode}}")
+    print(f"Phones: {{len(PHONES)}} | Per batch: {{PHONES_PER_BATCH}} | Msg/ip: {{MSG_PER_IP}} | Mode: {{mode}}")
     if not rem:
         print("Nothing to do.")
         return
