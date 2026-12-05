@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 As3ad Platform - Professional Admin Dashboard
-المنطق الأصلي (Login → Enable Gateway → Send) + Rounds + Phones + Texts + Status فوري
+المنطق الأصلي (Login → Enable Gateway → Send) + Rounds + Phones + Texts + Status فوري + تنظيف النص
 """
 
 import os
@@ -10,6 +10,7 @@ import json
 import time
 import random
 import re
+import html
 import threading
 from datetime import datetime
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
@@ -141,7 +142,7 @@ def load_operations():
                 except Exception: pass
     return ops
 
-# ====================== منطق الراوتر (نفس الأصلي) ======================
+# ====================== منطق الراوتر ======================
 def router_login(session, host, port):
     for protocol in ("https", "http"):
         try:
@@ -173,7 +174,6 @@ def router_login(session, host, port):
     return None, None
 
 def enable_sms_gateway(session, protocol, host, port, stok):
-    """نفس دالة الأصلي بالضبط"""
     base = f"{protocol}://{host}:{port}"
     url = f"{base}/cgi-bin/luci/;stok={stok}/admin/services/sms/smsgateway"
 
@@ -226,6 +226,11 @@ def enable_sms_gateway(session, protocol, host, port, stok):
     return False
 
 def send_sms(session, protocol, host, port, phone, text):
+    """إرسال الرسالة بنفس طريقة السكربت الأصلي + تنظيف النص"""
+    text = str(text).strip()
+    text = html.unescape(text)          # يحول &#039; إلى '
+    text = text.replace('\xa0', ' ')     # مسافات غير طبيعية
+
     url = f"{protocol}://{host}:{port}/cgi-bin/sms_send"
     params = {
         "username": DEFAULT_SMS_USER,
@@ -333,6 +338,7 @@ def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, sel
 
                 if texts_list:
                     text = random.choice(texts_list)
+                    text = html.unescape(str(text).strip())
                 else:
                     text = f"{i+1}-{rnd}"
 
@@ -396,7 +402,7 @@ def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, sel
                 append_line(CHECKED_FILE, f"{t} | {status}")
                 append_line(SUCCESS_FILE, f"{t} | {status}")
             elif not rd.get("alive"):
-                pass  # كان مكتوب مسبقاً LOGIN FAIL أو GATEWAY FAIL
+                pass
             else:
                 append_line(CHECKED_FILE, f"{t} | FAILED")
 
@@ -1225,7 +1231,7 @@ def api_termux_script():
 # -*- coding: utf-8 -*-
 # As3ad Admin - Termux Standalone
 
-import os, sys, time, random
+import os, sys, time, random, html
 
 try:
     import requests, urllib3
@@ -1314,6 +1320,9 @@ def enable_sms_gateway(session, protocol, host, port, stok):
     return False
 
 def send_sms(session, proto, host, port, phone, text):
+    text = str(text).strip()
+    text = html.unescape(text)
+    text = text.replace('\\xa0', ' ')
     url = f"{{proto}}://{{host}}:{{port}}/cgi-bin/sms_send"
     params = {{"username": SMS_USER, "password": SMS_PASS, "number": phone, "text": text}}
     try:
@@ -1361,7 +1370,11 @@ def main():
 
             phone = PHONES[phone_idx % len(PHONES)]
             phone_idx += 1
-            text = random.choice(TEXTS) if TEXTS else f"{{i+1}}-{{rnd}}"
+            if TEXTS:
+                text = random.choice(TEXTS)
+                text = html.unescape(str(text).strip())
+            else:
+                text = f"{{i+1}}-{{rnd}}"
 
             ok, err = send_sms(rd["session"], rd["protocol"], rd["host"], rd["port"], phone, text)
             if not ok:
