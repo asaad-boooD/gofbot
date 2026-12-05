@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 As3ad Platform - Professional Admin Dashboard (Sequential Round-Robin)
-Fixed: Robust file saving, strict normalization, frontend error alerts.
+Fixed: Robust file saving, less strict normalization, better error messages.
 """
 
 import os
@@ -62,6 +62,9 @@ def load_json(path, default=None):
 def save_json(path, data):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        try: os.fsync(f.fileno())
+        except Exception: pass
 
 def load_lines(path):
     if not os.path.exists(path): return []
@@ -70,31 +73,57 @@ def load_lines(path):
 
 def append_line(path, line):
     with open(path, "a", encoding="utf-8") as f:
-        f.write(line + "\n"); f.flush()
+        f.write(line + "\n")
+        f.flush()
         try: os.fsync(f.fileno())
         except Exception: pass
 
 def normalize_target(target):
-    """Strict normalization for IP:Port targets"""
-    target = str(target).strip().replace(" ", "") # Remove all spaces
-    if not target: return None
-    target = re.sub(r'^https?://', '', target).rstrip('/') # Remove http://
-    if ',' in target: target = target.split(',')[0] # Handle commas
-    
-    # Match IP/Domain and optional port
-    match = re.match(r'^([a-zA-Z0-9\.\-]+)(?::(\d+))?$', target)
-    if match:
-        host = match.group(1)
-        port = match.group(2) or "443"
+    """Normalization أكثر مرونة للـ IP:Port"""
+    if not target:
+        return None
+    target = str(target).strip()
+    # إزالة http/https و المسافات الزائدة
+    target = re.sub(r'^https?://', '', target, flags=re.IGNORECASE).rstrip('/').strip()
+    target = target.replace(" ", "")
+    if not target:
+        return None
+    # أخذ أول جزء لو في فواصل
+    if ',' in target:
+        target = target.split(',')[0].strip()
+    # فصل host و port
+    if ':' in target:
+        parts = target.rsplit(':', 1)
+        host = parts[0].strip()
+        port = parts[1].strip()
+        if not host or not port.isdigit():
+            return None
+        port = str(int(port))  # تنظيف الأرقام
+        if not (1 <= int(port) <= 65535):
+            return None
         return f"{host}:{port}"
+    else:
+        # بدون بورت → 443
+        if re.match(r'^[a-zA-Z0-9\.\-]+$', target):
+            return f"{target}:443"
     return None
 
 def normalize_phone(phone):
-    """Strict normalization for phone numbers (keeps digits and + only)"""
-    phone = str(phone).strip().replace(" ", "").replace("-", "")
-    if not phone: return None
-    phone = re.sub(r'[^\d+]', '', phone) # Keep only digits and +
-    if len(phone) < 7: return None # Too short to be a real number
+    """Normalization أكثر مرونة للأرقام"""
+    if not phone:
+        return None
+    phone = str(phone).strip()
+    # إزالة كل شيء غير رقم أو +
+    phone = re.sub(r'[^\d+]', '', phone)
+    if not phone:
+        return None
+    # لو بدأ بـ 00 حوّلها لـ +
+    if phone.startswith("00"):
+        phone = "+" + phone[2:]
+    # لازم يكون فيه أرقام كفاية
+    digits_only = re.sub(r'\D', '', phone)
+    if len(digits_only) < 7:
+        return None
     return phone
 
 def load_checked():
@@ -106,11 +135,13 @@ def load_checked():
             s[n] = parts[1].strip() if len(parts) > 1 else "Processed"
     return s
 
-def load_success_count(): return len(load_lines(SUCCESS_FILE))
+def load_success_count():
+    return len(load_lines(SUCCESS_FILE))
 
 def append_operation(op):
     with open(OPERATIONS_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps(op, ensure_ascii=False) + "\n"); f.flush()
+        f.write(json.dumps(op, ensure_ascii=False) + "\n")
+        f.flush()
         try: os.fsync(f.fileno())
         except Exception: pass
 
@@ -136,9 +167,12 @@ def router_login(session, host, port):
             r = session.post(url, data=data, headers=headers, timeout=45, allow_redirects=False)
             if r.status_code in (301, 302):
                 loc = r.headers.get("Location", "")
-                if "stok=" in loc: return protocol, loc.split("stok=")[1].split("/")[0].split(";")[0]
-            if r.status_code == 200 and "stok=" in r.url: return protocol, r.url.split("stok=")[1].split("/")[0]
-        except Exception: continue
+                if "stok=" in loc:
+                    return protocol, loc.split("stok=")[1].split("/")[0].split(";")[0]
+            if r.status_code == 200 and "stok=" in r.url:
+                return protocol, r.url.split("stok=")[1].split("/")[0]
+        except Exception:
+            continue
     return None, None
 
 def send_sms(session, protocol, host, port, phone, text):
@@ -157,7 +191,7 @@ def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, sel
     global current_job
     texts_list = load_lines(TEXTS_FILE)
     phones_list = load_lines(PHONES_FILE)
-    
+
     all_targets = load_lines(TARGETS_FILE)
     if selected_targets:
         targets = [t for t in all_targets if t in selected_targets]
@@ -165,100 +199,114 @@ def run_round_robin_job(rounds, delay_between_routers, delay_between_rounds, sel
         targets = all_targets
 
     total_messages = len(targets) * rounds
-    
+
     with job_lock:
         current_job.update({
             "running": True, "stop_requested": False,
             "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "total": total_messages, "done": 0, "success": 0, "failed": 0,
-            "rounds": rounds, "delay_between_routers": delay_between_routers, 
+            "rounds": rounds, "delay_between_routers": delay_between_routers,
             "delay_between_rounds": delay_between_rounds, "current_target": ""
         })
         save_json(JOB_STATUS_FILE, current_job)
-        
+
     if not targets or not phones_list:
-        with job_lock: current_job["running"] = False; save_json(JOB_STATUS_FILE, current_job)
+        with job_lock:
+            current_job["running"] = False
+            save_json(JOB_STATUS_FILE, current_job)
         return
 
     router_sessions = {}
     for t in targets:
         full = normalize_target(t)
-        if not full: continue
+        if not full:
+            continue
         host, port = full.split(":")
-        sess = requests.Session(); sess.verify = False
+        sess = requests.Session()
+        sess.verify = False
         proto, stok = router_login(sess, host, port)
         if stok:
-            router_sessions[t] = {"session": sess, "protocol": proto, "stok": stok, "host": host, "port": port, "alive": True, "sent": 0, "failed": 0}
+            router_sessions[t] = {
+                "session": sess, "protocol": proto, "stok": stok,
+                "host": host, "port": port, "alive": True, "sent": 0, "failed": 0
+            }
         else:
             router_sessions[t] = {"alive": False, "sent": 0, "failed": 0}
-            
+
     phone_idx = 0
-    
+
     try:
         for rnd in range(1, rounds + 1):
-            if current_job.get("stop_requested"): break
-            
+            if current_job.get("stop_requested"):
+                break
+
             for i, t in enumerate(targets):
-                if current_job.get("stop_requested"): break
-                
+                if current_job.get("stop_requested"):
+                    break
+
                 rd = router_sessions.get(t)
-                if not rd or not rd.get("alive"): continue 
-                
+                if not rd or not rd.get("alive"):
+                    continue
+
                 phone = phones_list[phone_idx % len(phones_list)]
                 phone_idx += 1
-                
+
                 text = random.choice(texts_list) if texts_list else f"{i+1}-{rnd}"
-                
+
                 with job_lock:
                     current_job["current_target"] = f"{t} (Round {rnd}/{rounds})"
                     save_json(JOB_STATUS_FILE, current_job)
-                
+
                 ok, err = send_sms(rd["session"], rd["protocol"], rd["host"], rd["port"], phone, text)
-                
+
                 if not ok:
                     proto, stok = router_login(rd["session"], rd["host"], rd["port"])
                     if stok:
                         rd["protocol"] = proto
                         rd["stok"] = stok
                         ok, err = send_sms(rd["session"], rd["protocol"], rd["host"], rd["port"], phone, text)
-                    
+
                     if not ok:
                         rd["alive"] = False
-                
-                if ok: rd["sent"] += 1
-                else: rd["failed"] += 1
-                
+
+                if ok:
+                    rd["sent"] += 1
+                else:
+                    rd["failed"] += 1
+
                 op = {
                     "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "target": t, "seq": i+1, "round": rnd,
                     "phone": phone, "text": text, "ok": bool(ok), "err": err
                 }
                 append_operation(op)
-                
+
                 with job_lock:
                     current_job["done"] += 1
-                    if ok: current_job["success"] += 1
-                    else: current_job["failed"] += 1
+                    if ok:
+                        current_job["success"] += 1
+                    else:
+                        current_job["failed"] += 1
                     save_json(JOB_STATUS_FILE, current_job)
-                
+
                 if i < len(targets) - 1:
                     time.sleep(delay_between_routers)
-                    
+
             if rnd < rounds and not current_job.get("stop_requested"):
                 with job_lock:
                     current_job["current_target"] = f"Round {rnd} finished. Waiting for {delay_between_rounds}s..."
                     save_json(JOB_STATUS_FILE, current_job)
                 time.sleep(delay_between_rounds)
-                
+
     finally:
         for t, rd in router_sessions.items():
-            if rd["alive"] and rd["sent"] > 0:
+            if rd.get("alive") and rd.get("sent", 0) > 0:
                 status = f"SENT {rd['sent']}/{rounds}"
                 append_line(CHECKED_FILE, f"{t} | {status}")
                 append_line(SUCCESS_FILE, f"{t} | {status}")
             else:
                 append_line(CHECKED_FILE, f"{t} | FAILED")
-                
+
         with job_lock:
             current_job["running"] = False
             current_job["current_target"] = ""
@@ -578,7 +626,7 @@ function selectOnlyUnchecked(){
 function exportSelected(){
   const selected = Array.from(document.querySelectorAll('.target-cb:checked')).map(cb => cb.getAttribute('data-target'));
   if(!selected.length){ alert('No targets selected'); return; }
-  const blob = new Blob([selected.join('\n') + '\n'], {type: 'text/plain;charset=utf-8'});
+  const blob = new Blob([selected.join('\\n') + '\\n'], {type: 'text/plain;charset=utf-8'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = 'selected_targets_' + new Date().toISOString().slice(0,10) + '.txt';
@@ -593,21 +641,21 @@ function loadPhonesFromFile(input){
 }
 
 function updatePhonesCount(){
-  const n = document.getElementById('phonesInput').value.split('\n').map(s => s.trim()).filter(Boolean).length;
+  const n = document.getElementById('phonesInput').value.split('\\n').map(s => s.trim()).filter(Boolean).length;
   document.getElementById('phonesCount').innerText = n;
 }
 
 async function loadPhones(){
   try {
     const r = await fetch('/api/phones', {cache: 'no-store'}); const d = await r.json();
-    document.getElementById('phonesInput').value = (d.phones || []).join('\n');
+    document.getElementById('phonesInput').value = (d.phones || []).join('\\n');
     updatePhonesCount();
   } catch (err) { console.error(err); }
 }
 
 async function savePhones(){
   try {
-    const phones = document.getElementById('phonesInput').value.split('\n').map(s => s.trim()).filter(Boolean);
+    const phones = document.getElementById('phonesInput').value.split('\\n').map(s => s.trim()).filter(Boolean);
     const r = await fetch('/api/save-phones', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({phones}), cache: 'no-store'});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Server error');
@@ -633,7 +681,7 @@ function loadTextsFromFile(input){
 }
 
 function updateTextsCount(){
-  const n = document.getElementById('textsInput').value.split('\n').map(s => s.trim()).filter(Boolean).length;
+  const n = document.getElementById('textsInput').value.split('\\n').map(s => s.trim()).filter(Boolean).length;
   document.getElementById('textsCount').innerText = n;
 }
 
@@ -644,7 +692,7 @@ async function loadTexts(){
     const r = await fetch('/api/texts', {cache: 'no-store'}); const d = await r.json();
     const texts = d.texts || [];
     if(texts.length){
-      document.getElementById('textsInput').value = texts.join('\n');
+      document.getElementById('textsInput').value = texts.join('\\n');
       document.getElementById('textsPreviewBox').style.display = 'block';
     }
     document.getElementById('textsCount').innerText = texts.length;
@@ -653,7 +701,7 @@ async function loadTexts(){
 
 async function saveTexts(){
   try {
-    const texts = document.getElementById('textsInput').value.split('\n').map(s => s.trim()).filter(Boolean);
+    const texts = document.getElementById('textsInput').value.split('\\n').map(s => s.trim()).filter(Boolean);
     const r = await fetch('/api/save-texts', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({texts}), cache: 'no-store'});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Server error');
@@ -674,7 +722,7 @@ async function clearTexts(){
 }
 
 async function startJob(){
-  const phones = document.getElementById('phonesInput').value.split('\n').map(s => s.trim()).filter(Boolean);
+  const phones = document.getElementById('phonesInput').value.split('\\n').map(s => s.trim()).filter(Boolean);
   if(!phones.length){ alert('Add at least one phone number'); return; }
   const selected = Array.from(document.querySelectorAll('.target-cb:checked')).map(cb => cb.getAttribute('data-target'));
   if(!selected.length){ alert('Select at least one target'); return; }
@@ -847,7 +895,7 @@ async function loadLogs(){
         <span class="seq">#${log.seq}</span>
         <span class="target">${log.target}</span>
         <span class="badge badge-connect">Connected</span>
-        <span class="badge ${badgeClass}">SMS: ${log.total_ok}/${log.total_sent}</span>
+        <span class="badge ${badgeClass}">SMS: \( {log.total_ok}/ \){log.total_sent}</span>
         <span class="ts">${log.ts}</span>
       </div>`;
     }).join('');
@@ -871,12 +919,14 @@ setInterval(loadLogs, 3000); loadLogs();
 # ====================== Routes ======================
 @app.route("/")
 def index():
-    if not session.get("logged_in"): return redirect(url_for("login"))
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
     return render_template_string(DASHBOARD_HTML)
 
 @app.route("/logs")
 def logs_page():
-    if not session.get("logged_in"): return redirect(url_for("login"))
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
     return render_template_string(LOGS_HTML)
 
 @app.route("/login", methods=["GET", "POST"])
@@ -904,18 +954,36 @@ def api_save_targets():
             content = f.read().decode("utf-8", errors="ignore")
             lines.extend([l.strip() for l in content.splitlines() if l.strip()])
         paste = request.form.get("paste", "")
-        if paste: lines.extend([l.strip() for l in paste.splitlines() if l.strip()])
-        
+        if paste:
+            lines.extend([l.strip() for l in paste.splitlines() if l.strip()])
+
         cleaned = []
+        rejected = 0
         for l in lines:
             n = normalize_target(l)
-            if n: cleaned.append(n)
-        cleaned = list(dict.fromkeys(cleaned)) # remove duplicates
-        
-        with open(TARGETS_FILE, "w", encoding="utf-8") as fh: 
+            if n:
+                cleaned.append(n)
+            else:
+                rejected += 1
+        cleaned = list(dict.fromkeys(cleaned))  # إزالة التكرار مع الحفاظ على الترتيب
+
+        if not cleaned:
+            return jsonify({
+                "error": f"No valid targets found. Rejected {rejected} lines. Check format (ip:port or domain)"
+            }), 400
+
+        with open(TARGETS_FILE, "w", encoding="utf-8") as fh:
             fh.write("\n".join(cleaned) + "\n")
-            
-        return jsonify({"message": f"Saved {len(cleaned)} targets", "count": len(cleaned)})
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except Exception:
+                pass
+
+        msg = f"Saved {len(cleaned)} targets"
+        if rejected:
+            msg += f" (rejected {rejected} invalid lines)"
+        return jsonify({"message": msg, "count": len(cleaned)})
     except Exception as e:
         return jsonify({"error": f"Could not save targets: {str(e)}"}), 500
 
@@ -926,91 +994,137 @@ def api_targets():
 
 # ---------- Phones ----------
 @app.route("/api/phones")
-def api_phones(): return jsonify({"phones": load_lines(PHONES_FILE)})
+def api_phones():
+    return jsonify({"phones": load_lines(PHONES_FILE)})
 
 @app.route("/api/save-phones", methods=["POST"])
 def api_save_phones():
     try:
         data = request.get_json(silent=True) or {}
         cleaned = []
+        rejected = 0
         for p in data.get("phones", []):
             n = normalize_phone(p)
-            if n: cleaned.append(n)
-        cleaned = list(dict.fromkeys(cleaned)) # remove duplicates
-        
-        with open(PHONES_FILE, "w", encoding="utf-8") as fh: 
+            if n:
+                cleaned.append(n)
+            else:
+                rejected += 1
+        cleaned = list(dict.fromkeys(cleaned))
+
+        if not cleaned:
+            return jsonify({
+                "error": f"No valid phone numbers found. Rejected {rejected} lines. Need at least 7 digits"
+            }), 400
+
+        with open(PHONES_FILE, "w", encoding="utf-8") as fh:
             fh.write("\n".join(cleaned) + "\n")
-            
-        return jsonify({"message": f"Saved {len(cleaned)} phone(s)", "count": len(cleaned)})
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except Exception:
+                pass
+
+        msg = f"Saved {len(cleaned)} phone(s)"
+        if rejected:
+            msg += f" (rejected {rejected} invalid)"
+        return jsonify({"message": msg, "count": len(cleaned)})
     except Exception as e:
         return jsonify({"error": f"Could not save phones: {str(e)}"}), 500
 
 # ---------- Texts ----------
 @app.route("/api/texts")
-def api_texts(): return jsonify({"texts": load_lines(TEXTS_FILE)})
+def api_texts():
+    return jsonify({"texts": load_lines(TEXTS_FILE)})
 
 @app.route("/api/save-texts", methods=["POST"])
 def api_save_texts():
     try:
         data = request.get_json(silent=True) or {}
         cleaned = [t.strip() for t in data.get("texts", []) if t and t.strip()]
-        with open(TEXTS_FILE, "w", encoding="utf-8") as fh: 
+        with open(TEXTS_FILE, "w", encoding="utf-8") as fh:
             fh.write("\n".join(cleaned) + "\n")
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except Exception:
+                pass
         return jsonify({"message": f"Saved {len(cleaned)} text(s)", "count": len(cleaned)})
     except Exception as e:
         return jsonify({"error": f"Could not save texts: {str(e)}"}), 500
 
 @app.route("/api/clear-texts", methods=["POST"])
 def api_clear_texts():
-    if os.path.exists(TEXTS_FILE): os.remove(TEXTS_FILE)
+    if os.path.exists(TEXTS_FILE):
+        os.remove(TEXTS_FILE)
     return jsonify({"status": "cleared"})
 
 # ---------- Logs ----------
 @app.route("/api/logs")
 def api_logs():
-    ops = load_operations(); grouped = {}
+    ops = load_operations()
+    grouped = {}
     for op in ops:
         target = op.get("target")
-        if not target: continue
+        if not target:
+            continue
         if target not in grouped:
-            grouped[target] = {"target": target, "seq": op.get("seq"), "ts": op.get("ts"), "total_sent": 0, "total_ok": 0}
+            grouped[target] = {
+                "target": target, "seq": op.get("seq"), "ts": op.get("ts"),
+                "total_sent": 0, "total_ok": 0
+            }
         grouped[target]["ts"] = op.get("ts")
         grouped[target]["total_sent"] += 1
-        if op.get("ok"): grouped[target]["total_ok"] += 1
+        if op.get("ok"):
+            grouped[target]["total_ok"] += 1
     result = list(grouped.values())
     result.sort(key=lambda x: x["ts"] or "", reverse=True)
     return jsonify({"logs": result})
 
 @app.route("/api/clear-logs", methods=["POST"])
 def api_clear_logs():
-    if os.path.exists(OPERATIONS_FILE): os.remove(OPERATIONS_FILE)
+    if os.path.exists(OPERATIONS_FILE):
+        os.remove(OPERATIONS_FILE)
     return jsonify({"status": "cleared"})
 
 @app.route("/api/export-logs")
 def api_export_logs():
-    if not os.path.exists(OPERATIONS_FILE): return "No logs available", 404
-    with open(OPERATIONS_FILE, "r", encoding="utf-8") as f: content = f.read()
-    return Response(content, mimetype="application/x-ndjson", headers={"Content-Disposition": "attachment;filename=operations_log.jsonl"})
+    if not os.path.exists(OPERATIONS_FILE):
+        return "No logs available", 404
+    with open(OPERATIONS_FILE, "r", encoding="utf-8") as f:
+        content = f.read()
+    return Response(
+        content,
+        mimetype="application/x-ndjson",
+        headers={"Content-Disposition": "attachment;filename=operations_log.jsonl"}
+    )
 
 # ---------- Job ----------
 @app.route("/api/start", methods=["POST"])
 def api_start():
-    if current_job.get("running"): return jsonify({"error": "A job is already running"}), 400
-    
+    if current_job.get("running"):
+        return jsonify({"error": "A job is already running"}), 400
+
     try:
         data = request.get_json(silent=True) or {}
         phones = []
         for p in data.get("phones", []):
             n = normalize_phone(p)
-            if n: phones.append(n)
+            if n:
+                phones.append(n)
         phones = list(dict.fromkeys(phones))
-        
-        if not phones: return jsonify({"error": "Phone numbers required"}), 400
-        
-        with open(PHONES_FILE, "w", encoding="utf-8") as fh: 
+
+        if not phones:
+            return jsonify({"error": "Phone numbers required"}), 400
+
+        with open(PHONES_FILE, "w", encoding="utf-8") as fh:
             fh.write("\n".join(phones) + "\n")
-            
-        if not os.path.exists(TARGETS_FILE) or not load_lines(TARGETS_FILE): 
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except Exception:
+                pass
+
+        if not os.path.exists(TARGETS_FILE) or not load_lines(TARGETS_FILE):
             return jsonify({"error": "No targets found. Please save targets first."}), 400
 
         rounds = max(1, int(data.get("rounds", 10)))
@@ -1037,8 +1151,13 @@ def api_stop():
 @app.route("/api/reset", methods=["POST"])
 def api_reset():
     for f in (CHECKED_FILE, SUCCESS_FILE, JOB_STATUS_FILE):
-        if os.path.exists(f): os.remove(f)
-    current_job.update({"running": False, "stop_requested": False, "total": 0, "done": 0, "success": 0, "failed": 0, "current_target": "", "started_at": None})
+        if os.path.exists(f):
+            os.remove(f)
+    current_job.update({
+        "running": False, "stop_requested": False,
+        "total": 0, "done": 0, "success": 0, "failed": 0,
+        "current_target": "", "started_at": None
+    })
     return jsonify({"status": "reset"})
 
 @app.route("/api/status")
@@ -1050,9 +1169,15 @@ def api_status():
 
 @app.route("/api/download-success")
 def api_download_success():
-    if not os.path.exists(SUCCESS_FILE): return "No results available", 404
-    with open(SUCCESS_FILE, "r", encoding="utf-8") as f: content = f.read()
-    return Response(content, mimetype="text/plain", headers={"Content-Disposition": "attachment;filename=sms_success.txt"})
+    if not os.path.exists(SUCCESS_FILE):
+        return "No results available", 404
+    with open(SUCCESS_FILE, "r", encoding="utf-8") as f:
+        content = f.read()
+    return Response(
+        content,
+        mimetype="text/plain",
+        headers={"Content-Disposition": "attachment;filename=sms_success.txt"}
+    )
 
 @app.route("/api/termux-script")
 def api_termux_script():
@@ -1184,7 +1309,11 @@ def main():
 if __name__ == "__main__":
     main()
 '''
-    return Response(script, mimetype="text/x-python", headers={"Content-Disposition": "attachment;filename=router_tester_termux.py"})
+    return Response(
+        script,
+        mimetype="text/x-python",
+        headers={"Content-Disposition": "attachment;filename=router_tester_termux.py"}
+    )
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
