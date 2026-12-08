@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-As3ad Platform - Router SMS Sender (Multi-Slot, Sequential)
-منصة إرسال SMS عبر راوترات TR1905 / LuCI - تبويبين مستقلين
-- ملف عناوين (راوترات): targets_<slot>.txt
-- ملف أرقام (هواتف): phones_<slot>.txt
-- ملف نصوص: texts_<slot>.txt
-- دورات متعددة (تكرار المرور على كل الراوترات)
-- تأخير بين راوتر وراوتر (معالجة تسلسلية لتخفيف الضغط)
+As3ad Platform - Router SMS Sender (Multi-Slot + Test)
+- 3 تبويبات تشغيل منتظمة (1, 2, 3)
+- تبويب اختبار مستقل: راوتر واحد + ملف أرقام + ملف نصوص
+  يرسل رقم رقم بفاصل زمني بين كل رسالة
 """
 
 import os
@@ -34,8 +31,9 @@ DEFAULT_SMS_PASS = "123456"
 DEFAULT_ROUTER_USER = "admin"
 DEFAULT_ROUTER_PASS = "admin"
 
-SLOT_IDS = [1, 2]
+SLOT_IDS = [1, 2, 3]
 
+# ====================== ملفات ======================
 def slot_files(slot):
     return {
         "targets":  f"targets_{slot}.txt",
@@ -45,6 +43,17 @@ def slot_files(slot):
         "success":  f"sms_success_{slot}.txt",
         "job":      f"job_status_{slot}.json",
         "settings": f"slot_settings_{slot}.json",
+    }
+
+def test_files():
+    return {
+        "target":   "test_target.txt",
+        "phones":   "test_phones.txt",
+        "texts":    "test_texts.txt",
+        "checked":  "test_checked.txt",
+        "success":  "test_success.txt",
+        "job":      "test_job.json",
+        "settings": "test_settings.json",
     }
 
 def new_job_state():
@@ -58,15 +67,33 @@ def new_job_state():
         "phones_count": 0, "texts_count": 0,
     }
 
+def new_test_job_state():
+    return {
+        "running": False, "stop_requested": False,
+        "total": 0, "done": 0, "success": 0, "failed": 0,
+        "current_phone": "", "started_at": None,
+        "delay_between_messages": 10,
+        "target": "",
+    }
+
 current_jobs = {s: new_job_state() for s in SLOT_IDS}
-job_locks = {s: threading.Lock() for s in SLOT_IDS}
+job_locks = {s: threading.RLock() for s in SLOT_IDS}
+
+test_job = new_test_job_state()
+test_job_lock = threading.RLock()
 
 def valid_slot(slot):
     return slot in SLOT_IDS
 
-def save_job(slot):
+def save_slot_job(slot):
     with job_locks[slot]:
-        save_json(slot_files(slot)["job"], dict(current_jobs[slot]))
+        snap = dict(current_jobs[slot])
+    save_json(slot_files(slot)["job"], snap)
+
+def save_test_job():
+    with test_job_lock:
+        snap = dict(test_job)
+    save_json(test_files()["job"], snap)
 
 # ====================== دوال مساعدة ======================
 def load_json(path, default=None):
@@ -119,6 +146,15 @@ def load_checked(slot):
 
 def load_success_count(slot):
     return len(load_lines(slot_files(slot)["success"]))
+
+def load_test_checked():
+    """يعيد set من الأرقام المُختبرة (OK أو FAIL)"""
+    s = set()
+    for line in load_lines(test_files()["checked"]):
+        p = line.split("|")[0].strip()
+        if p:
+            s.add(p)
+    return s
 
 # ====================== منطق الراوتر ======================
 def router_login(session, host, port):
@@ -198,9 +234,9 @@ def send_sms(session, protocol, host, port, phone, text):
     except Exception as e:
         return False, str(e)[:120]
 
+# ====================== تشغيل Slot ======================
 def process_router_cycle(target, messages_per_ip, phone_getter, texts_list,
                           delay_min, delay_max, stop_event):
-    """معالجة راوتر واحد لدورة واحدة: يرسل messages_per_ip رسالة"""
     full = normalize_target(target)
     if not full:
         return False, "INVALID TARGET"
@@ -234,7 +270,6 @@ def process_router_cycle(target, messages_per_ip, phone_getter, texts_list,
         return True, f"SENT {success_count}/{messages_per_ip}"
     return False, "SMS FAIL"
 
-# ====================== تشغيل المهمة ======================
 def run_job(slot, messages_per_ip, cycles, delay_min, delay_max, delay_between_routers):
     files = slot_files(slot)
     stop_event = threading.Event()
@@ -257,12 +292,12 @@ def run_job(slot, messages_per_ip, cycles, delay_min, delay_max, delay_between_r
             "current_target": "",
             "total": len(remaining) * cycles,
         })
-    save_job(slot)
+    save_slot_job(slot)
 
     if not remaining or not phones or not texts:
         with job_locks[slot]:
             current_jobs[slot]["running"] = False
-        save_job(slot)
+        save_slot_job(slot)
         return
 
     phone_idx = 0
@@ -282,7 +317,7 @@ def run_job(slot, messages_per_ip, cycles, delay_min, delay_max, delay_between_r
                 break
             with job_locks[slot]:
                 job["current_cycle"] = cycle + 1
-            save_job(slot)
+            save_slot_job(slot)
 
             for idx, target in enumerate(remaining):
                 if job.get("stop_requested"):
@@ -291,7 +326,7 @@ def run_job(slot, messages_per_ip, cycles, delay_min, delay_max, delay_between_r
 
                 with job_locks[slot]:
                     job["current_target"] = target
-                save_job(slot)
+                save_slot_job(slot)
 
                 ok, msg = process_router_cycle(
                     target, messages_per_ip, next_phone, texts,
@@ -305,18 +340,16 @@ def run_job(slot, messages_per_ip, cycles, delay_min, delay_max, delay_between_r
                         routers_success.add(normalize_target(target))
                     else:
                         job["failed"] += 1
-                save_job(slot)
+                save_slot_job(slot)
 
                 if ok:
                     append_line(files["success"], f"{target} | cycle {cycle+1} | {msg}")
 
-                # تأخير بين راوتر وراوتر (لا نطبّقه بعد آخر راوتر بآخر دورة)
                 is_last = (cycle == cycles - 1 and idx == len(remaining) - 1)
                 if not is_last and not job.get("stop_requested"):
                     if stop_event.wait(delay_between_routers):
                         break
 
-        # تعليم الراوترات اللي نجحت مرة على الأقل بأنها منتهية
         for t in routers_success:
             append_line(files["checked"], t)
     except Exception as e:
@@ -326,7 +359,113 @@ def run_job(slot, messages_per_ip, cycles, delay_min, delay_max, delay_between_r
         with job_locks[slot]:
             job["running"] = False
             job["current_target"] = ""
-        save_job(slot)
+        save_slot_job(slot)
+
+# ====================== تشغيل Test ======================
+def run_test_job(target, delay_between_messages):
+    files = test_files()
+    stop_event = threading.Event()
+
+    full = normalize_target(target)
+    if not full:
+        with test_job_lock:
+            test_job["running"] = False
+        save_test_job()
+        return
+    host, port = full.split(":")
+
+    phones = load_lines(files["phones"])
+    texts = load_lines(files["texts"])
+    already = load_test_checked()
+    remaining = [p for p in phones if p not in already]
+
+    with test_job_lock:
+        test_job.update({
+            "stop_requested": False, "running": True,
+            "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "delay_between_messages": delay_between_messages,
+            "target": full,
+            "done": 0, "success": 0, "failed": 0,
+            "current_phone": "",
+            "total": len(remaining),
+        })
+    save_test_job()
+
+    if not remaining or not texts:
+        with test_job_lock:
+            test_job["running"] = False
+        save_test_job()
+        return
+
+    session = None
+    protocol = None
+    stok = None
+    consecutive_login_fails = 0
+
+    def do_login():
+        nonlocal session, protocol, stok, consecutive_login_fails
+        session = requests.Session()
+        session.verify = False
+        protocol, stok = router_login(session, host, port)
+        if stok:
+            if not enable_sms_gateway(session, protocol, host, port, stok):
+                time.sleep(1)
+                enable_sms_gateway(session, protocol, host, port, stok)
+            time.sleep(1.5)
+            consecutive_login_fails = 0
+            return True
+        consecutive_login_fails += 1
+        return False
+
+    try:
+        do_login()
+
+        for phone in remaining:
+            if test_job.get("stop_requested"):
+                stop_event.set()
+                break
+
+            with test_job_lock:
+                test_job["current_phone"] = phone
+            save_test_job()
+
+            if stok is None:
+                if not do_login():
+                    if consecutive_login_fails >= 3:
+                        with test_job_lock:
+                            test_job["current_phone"] = "STOPPED: router unreachable"
+                        break
+
+            ok = False
+            if stok is not None:
+                text = random.choice(texts)
+                ok, _ = send_sms(session, protocol, host, port, phone, text)
+                if not ok:
+                    stok = None
+
+            with test_job_lock:
+                test_job["done"] += 1
+                if ok:
+                    test_job["success"] += 1
+                else:
+                    test_job["failed"] += 1
+            save_test_job()
+
+            append_line(files["checked"], f"{phone} | {'OK' if ok else 'FAIL'}")
+            if ok:
+                append_line(files["success"], f"{phone} | SENT")
+
+            if not test_job.get("stop_requested"):
+                if stop_event.wait(delay_between_messages):
+                    break
+    except Exception as e:
+        with test_job_lock:
+            test_job["current_phone"] = f"ERROR: {e}"
+    finally:
+        with test_job_lock:
+            test_job["running"] = False
+            test_job["current_phone"] = ""
+        save_test_job()
 
 # ====================== حماية ======================
 def require_login(f):
@@ -389,7 +528,7 @@ DASHBOARD_HTML = """
 <title>As3ad | SMS Sender</title>
 <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#050810;--panel:#0f172a;--primary:#00f0ff;--success:#10b981;--danger:#f43f5e;--warning:#f59e0b;--text:#e2e8f0;--muted:#64748b;--border:#1e293b}
+:root{--bg:#050810;--panel:#0f172a;--primary:#00f0ff;--success:#10b981;--danger:#f43f5e;--warning:#f59e0b;--text:#e2e8f0;--muted:#64748b;--border:#1e293b;--purple:#a855f7}
 *{box-sizing:border-box;margin:0;padding:0;font-family:'Cairo',sans-serif}
 body{background:var(--bg);color:var(--text);min-height:100vh}
 .top{background:var(--panel);border-bottom:1px solid var(--border);padding:16px 24px;display:flex;justify-content:space-between;align-items:center}
@@ -412,6 +551,7 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
 .btn-s{background:var(--success);color:#fff}
 .btn-d{background:var(--danger);color:#fff}
 .btn-w{background:var(--warning);color:#000}
+.btn-v{background:var(--purple);color:#fff}
 .btn:disabled{opacity:.45;cursor:not-allowed}
 .btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:12px}
 .stat{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
@@ -419,14 +559,17 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
 .stat-box .n{font-size:22px;font-weight:900;color:var(--primary)}
 .stat-box .l{font-size:12px;color:var(--muted);margin-top:4px}
 .info{background:rgba(0,240,255,.05);border:1px solid rgba(0,240,255,.18);border-radius:10px;padding:14px;font-size:13px;line-height:1.7;margin-bottom:16px}
+.info.t{background:rgba(168,85,247,.06);border-color:rgba(168,85,247,.25)}
 .ok{color:var(--success)}.fail{color:var(--danger)}
 .progress-bar{height:8px;background:#1e293b;border-radius:4px;overflow:hidden;margin:12px 0}
 .progress-bar div{height:100%;background:var(--primary);transition:width .3s}
 .tabs{display:flex;gap:6px;margin-bottom:20px;border-bottom:2px solid var(--border);overflow-x:auto}
 .tab{background:transparent;border:none;padding:14px 22px;color:var(--muted);font-size:15px;font-weight:800;cursor:pointer;border-bottom:3px solid transparent;font-family:inherit;white-space:nowrap;display:flex;align-items:center;gap:8px}
 .tab.active{color:var(--primary);border-bottom-color:var(--primary)}
+.tab.test.active{color:var(--purple);border-bottom-color:var(--purple)}
 .tab .badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:10px;background:rgba(255,255,255,.06)}
 .tab.active .badge{background:rgba(0,240,255,.15);color:var(--primary)}
+.tab.test.active .badge{background:rgba(168,85,247,.18);color:var(--purple)}
 .req{color:var(--danger);font-size:12px;font-weight:700}
 .hint{font-size:12px;color:var(--muted);margin-top:6px}
 .split{display:grid;grid-template-columns:1fr 1fr;gap:18px}
@@ -443,109 +586,182 @@ textarea{min-height:90px;resize:vertical;direction:ltr;text-align:left;font-fami
   <div class="tabs">
     <button class="tab active" data-slot="1" onclick="switchTab(1)">تبويب 1 <span class="badge" id="badge1"></span></button>
     <button class="tab" data-slot="2" onclick="switchTab(2)">تبويب 2 <span class="badge" id="badge2"></span></button>
+    <button class="tab" data-slot="3" onclick="switchTab(3)">تبويب 3 <span class="badge" id="badge3"></span></button>
+    <button class="tab test" data-slot="test" onclick="switchTab('test')">🧪 اختبار <span class="badge" id="badgeTest"></span></button>
   </div>
 
-  <h1>إرسال SMS عبر الراوترات — تبويب <span id="activeSlotLabel">1</span></h1>
+  <!-- ============ قسم التبويبات العادية (1, 2, 3) ============ -->
+  <div id="slotSection">
+    <h1>إرسال SMS عبر الراوترات — تبويب <span id="activeSlotLabel">1</span></h1>
 
-  <div class="stat">
-    <div class="stat-box"><div class="n" id="sTotal">0</div><div class="l">إجمالي المتبقي</div></div>
-    <div class="stat-box"><div class="n" id="sDone">0</div><div class="l">تم فحصه</div></div>
-    <div class="stat-box"><div class="n ok" id="sSuccess">0</div><div class="l">ناجح</div></div>
-    <div class="stat-box"><div class="n fail" id="sFailed">0</div><div class="l">فشل</div></div>
-  </div>
-  <div class="progress-bar"><div id="prog" style="width:0%"></div></div>
-  <div class="info" id="statusLine">الحالة: جاهز</div>
-
-  <!-- العناوين -->
-  <div class="card">
-    <div class="card-title">1) ملف العناوين (IP:Port) <span class="req">(إلزامي)</span></div>
-    <div class="fg">
-      <label>ارفع ملف .txt (كل سطر ip:port)</label>
-      <input type="file" id="targetsFile" accept=".txt">
+    <div class="stat">
+      <div class="stat-box"><div class="n" id="sTotal">0</div><div class="l">إجمالي المتبقي</div></div>
+      <div class="stat-box"><div class="n" id="sDone">0</div><div class="l">تم فحصه</div></div>
+      <div class="stat-box"><div class="n ok" id="sSuccess">0</div><div class="l">ناجح</div></div>
+      <div class="stat-box"><div class="n fail" id="sFailed">0</div><div class="l">فشل</div></div>
     </div>
-    <div class="fg">
-      <label>أو الصق العناوين هنا</label>
-      <textarea id="targetsPaste" placeholder="192.168.1.1:443&#10;10.0.0.5:8443"></textarea>
-    </div>
-    <button class="btn btn-p" onclick="saveTargets()">💾 حفظ العناوين</button>
-    <span id="targetsInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
-  </div>
-
-  <!-- الأرقام + النصوص -->
-  <div class="split">
-    <div class="card">
-      <div class="card-title">2) ملف الأرقام <span class="req">(إلزامي)</span></div>
-      <div class="fg">
-        <label>ارفع ملف .txt — كل سطر = رقم</label>
-        <input type="file" id="phonesFile" accept=".txt">
-      </div>
-      <button class="btn btn-p" onclick="savePhones()">💾 حفظ الأرقام</button>
-      <span id="phonesInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
-      <p class="hint">يتم توزيع الأرقام بالتناوب على الرسائل.</p>
-    </div>
+    <div class="progress-bar"><div id="prog" style="width:0%"></div></div>
+    <div class="info" id="statusLine">الحالة: جاهز</div>
 
     <div class="card">
-      <div class="card-title">3) ملف النصوص <span class="req">(إلزامي)</span></div>
+      <div class="card-title">1) ملف العناوين (IP:Port) <span class="req">(إلزامي)</span></div>
       <div class="fg">
-        <label>ارفع ملف .txt — كل سطر = رسالة</label>
-        <input type="file" id="textsFile" accept=".txt">
+        <label>ارفع ملف .txt (كل سطر ip:port)</label>
+        <input type="file" id="targetsFile" accept=".txt">
       </div>
-      <button class="btn btn-p" onclick="saveTexts()">💾 حفظ النصوص</button>
-      <span id="textsInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
-      <p class="hint">اختيار عشوائي من الملف لكل رسالة.</p>
+      <div class="fg">
+        <label>أو الصق العناوين هنا</label>
+        <textarea id="targetsPaste" placeholder="192.168.1.1:443&#10;10.0.0.5:8443"></textarea>
+      </div>
+      <button class="btn btn-p" onclick="saveTargets()">💾 حفظ العناوين</button>
+      <span id="targetsInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="card-title">2) ملف الأرقام <span class="req">(إلزامي)</span></div>
+        <div class="fg">
+          <label>ارفع ملف .txt — كل سطر = رقم</label>
+          <input type="file" id="phonesFile" accept=".txt">
+        </div>
+        <button class="btn btn-p" onclick="savePhones()">💾 حفظ الأرقام</button>
+        <span id="phonesInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
+        <p class="hint">توزيع الأرقام بالتناوب على الرسائل.</p>
+      </div>
+
+      <div class="card">
+        <div class="card-title">3) ملف النصوص <span class="req">(إلزامي)</span></div>
+        <div class="fg">
+          <label>ارفع ملف .txt — كل سطر = رسالة</label>
+          <input type="file" id="textsFile" accept=".txt">
+        </div>
+        <button class="btn btn-p" onclick="saveTexts()">💾 حفظ النصوص</button>
+        <span id="textsInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
+        <p class="hint">اختيار عشوائي من الملف لكل رسالة.</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">4) إعدادات الإرسال</div>
+      <div class="row3">
+        <div class="fg">
+          <label>رسائل لكل راوتر (بالدورة)</label>
+          <input type="number" id="msgPerIp" value="1" min="1" max="20">
+        </div>
+        <div class="fg">
+          <label>عدد الدورات</label>
+          <input type="number" id="cycles" value="1" min="1" max="50">
+        </div>
+        <div class="fg">
+          <label>تأخير بين الراوترات (ثانية)</label>
+          <input type="number" id="delayBetweenRouters" value="30" min="0" max="3600">
+        </div>
+      </div>
+      <div class="row">
+        <div class="fg">
+          <label>تأخير بين الرسائل — من (ث)</label>
+          <input type="number" id="delayMin" value="8" min="3" max="60">
+        </div>
+        <div class="fg">
+          <label>تأخير بين الرسائل — إلى (ث)</label>
+          <input type="number" id="delayMax" value="18" min="5" max="90">
+        </div>
+      </div>
+      <p class="hint">🔹 المعالجة تسلسلية (راوتر واحد في كل مرة) لتفادي الضغط.</p>
+    </div>
+
+    <div class="card">
+      <div class="card-title">5) التحكم</div>
+      <div class="btns">
+        <button class="btn btn-s" id="btnStart" onclick="startJob()">▶ تشغيل / استئناف</button>
+        <button class="btn btn-d" id="btnStop" onclick="stopJob()" disabled>⏹ إيقاف</button>
+        <button class="btn btn-w" onclick="resetProgress()">↺ تصفير التقدم</button>
+        <button class="btn btn-p" onclick="downloadSuccess()">⬇ تحميل النتائج الناجحة</button>
+      </div>
     </div>
   </div>
 
-  <!-- الإعدادات -->
-  <div class="card">
-    <div class="card-title">4) إعدادات الإرسال</div>
-    <div class="row3">
+  <!-- ============ قسم الاختبار ============ -->
+  <div id="testSection" style="display:none">
+    <h1>🧪 اختبار راوتر واحد — رقم رقم</h1>
+
+    <div class="stat">
+      <div class="stat-box"><div class="n" id="tTotal">0</div><div class="l">أرقام متبقية</div></div>
+      <div class="stat-box"><div class="n" id="tDone">0</div><div class="l">تم اختباره</div></div>
+      <div class="stat-box"><div class="n ok" id="tSuccess">0</div><div class="l">ناجح</div></div>
+      <div class="stat-box"><div class="n fail" id="tFailed">0</div><div class="l">فشل</div></div>
+    </div>
+    <div class="progress-bar"><div id="tProg" style="width:0%"></div></div>
+    <div class="info t" id="tStatusLine">الحالة: جاهز</div>
+
+    <div class="card">
+      <div class="card-title">1) عنوان الراوتر <span class="req">(إلزامي)</span></div>
       <div class="fg">
-        <label>عدد الرسائل لكل راوتر (بالدورة)</label>
-        <input type="number" id="msgPerIp" value="1" min="1" max="20">
+        <label>IP:Port</label>
+        <input type="text" id="tTarget" placeholder="192.168.1.1:443" dir="ltr" style="text-align:left">
       </div>
-      <div class="fg">
-        <label>عدد الدورات (لكل الراوترات)</label>
-        <input type="number" id="cycles" value="1" min="1" max="50">
+      <button class="btn btn-v" onclick="saveTestTarget()">💾 حفظ العنوان</button>
+      <span id="tTargetInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="card-title">2) ملف الأرقام <span class="req">(إلزامي)</span></div>
+        <div class="fg">
+          <label>ارفع ملف .txt — كل سطر = رقم</label>
+          <input type="file" id="tPhonesFile" accept=".txt">
+        </div>
+        <button class="btn btn-v" onclick="saveTestPhones()">💾 حفظ الأرقام</button>
+        <span id="tPhonesInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
+        <p class="hint">سيتم اختبار كل رقم على حدة.</p>
       </div>
-      <div class="fg">
-        <label>تأخير بين الراوترات (ثانية)</label>
-        <input type="number" id="delayBetweenRouters" value="30" min="0" max="3600">
+
+      <div class="card">
+        <div class="card-title">3) ملف النصوص <span class="req">(إلزامي)</span></div>
+        <div class="fg">
+          <label>ارفع ملف .txt — كل سطر = رسالة</label>
+          <input type="file" id="tTextsFile" accept=".txt">
+        </div>
+        <button class="btn btn-v" onclick="saveTestTexts()">💾 حفظ النصوص</button>
+        <span id="tTextsInfo" style="margin-right:12px;font-size:13px;color:var(--muted)"></span>
+        <p class="hint">اختيار عشوائي لكل رسالة.</p>
       </div>
     </div>
-    <div class="row">
+
+    <div class="card">
+      <div class="card-title">4) إعدادات الاختبار</div>
       <div class="fg">
-        <label>تأخير بين الرسائل (ثانية) — من</label>
-        <input type="number" id="delayMin" value="8" min="3" max="60">
+        <label>تأخير بين كل رسالة وأخرى (ثانية)</label>
+        <input type="number" id="tDelay" value="10" min="1" max="600">
       </div>
-      <div class="fg">
-        <label>تأخير بين الرسائل (ثانية) — إلى</label>
-        <input type="number" id="delayMax" value="18" min="5" max="90">
+      <p class="hint">🔹 يتم تسجيل الدخول مرة واحدة لكل جلسة، ويُعاد عند الحاجة. رسالة واحدة لكل رقم.</p>
+    </div>
+
+    <div class="card">
+      <div class="card-title">5) التحكم</div>
+      <div class="btns">
+        <button class="btn btn-s" id="tBtnStart" onclick="startTest()">▶ بدء الاختبار</button>
+        <button class="btn btn-d" id="tBtnStop" onclick="stopTest()" disabled>⏹ إيقاف</button>
+        <button class="btn btn-w" onclick="resetTest()">↺ تصفير</button>
+        <button class="btn btn-v" onclick="downloadTestSuccess()">⬇ تحميل النتائج الناجحة</button>
       </div>
     </div>
-    <p class="hint">🔹 المعالجة تسلسلية (راوتر واحد في كل مرة) لتفادي الضغط.</p>
   </div>
 
-  <!-- التحكم -->
-  <div class="card">
-    <div class="card-title">5) التحكم</div>
-    <div class="btns">
-      <button class="btn btn-s" id="btnStart" onclick="startJob()">▶ تشغيل / استئناف</button>
-      <button class="btn btn-d" id="btnStop" onclick="stopJob()" disabled>⏹ إيقاف</button>
-      <button class="btn btn-w" onclick="resetProgress()">↺ تصفير التقدم</button>
-      <button class="btn btn-p" onclick="downloadSuccess()">⬇ تحميل النتائج الناجحة</button>
-    </div>
-  </div>
 </div>
 
 <script>
 let activeSlot = 1;
-const slotStatus = {1: null, 2: null};
+const slotStatus = {1: null, 2: null, 3: null};
+let testStatus = null;
 const forms = {
   1: {msgPerIp:1, cycles:1, delayBetweenRouters:30, delayMin:8, delayMax:18},
-  2: {msgPerIp:1, cycles:1, delayBetweenRouters:30, delayMin:8, delayMax:18}
+  2: {msgPerIp:1, cycles:1, delayBetweenRouters:30, delayMin:8, delayMax:18},
+  3: {msgPerIp:1, cycles:1, delayBetweenRouters:30, delayMin:8, delayMax:18}
 };
+let testForm = {target: '', delay: 10};
 
+/* ---------- Slot form ---------- */
 function readForm() {
   return {
     msgPerIp: document.getElementById('msgPerIp').value,
@@ -563,19 +779,53 @@ function writeForm(s) {
   document.getElementById('delayMax').value = s.delayMax || 18;
 }
 
-function switchTab(slot) {
-  if (slot === activeSlot) return;
-  forms[activeSlot] = readForm();
-  activeSlot = slot;
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', +t.dataset.slot === slot));
-  document.getElementById('activeSlotLabel').innerText = slot;
-  writeForm(forms[slot]);
-  ['targetsPaste','targetsInfo','phonesInfo','textsInfo'].forEach(id => document.getElementById(id).innerText !== undefined ? document.getElementById(id).innerText = '' : document.getElementById(id).value = '');
-  document.getElementById('targetsPaste').value = '';
-  ['targetsFile','phonesFile','textsFile'].forEach(id => document.getElementById(id).value = '');
-  renderActiveStats();
+/* ---------- Test form ---------- */
+function readTestForm() {
+  return {
+    target: document.getElementById('tTarget').value,
+    delay: document.getElementById('tDelay').value
+  };
+}
+function writeTestForm(s) {
+  document.getElementById('tTarget').value = s.target || '';
+  document.getElementById('tDelay').value = s.delay || 10;
 }
 
+/* ---------- Tabs ---------- */
+function switchTab(slot) {
+  if (slot === activeSlot) return;
+  if (activeSlot === 'test') testForm = readTestForm();
+  else forms[activeSlot] = readForm();
+  activeSlot = slot;
+
+  document.querySelectorAll('.tab').forEach(t => {
+    t.classList.toggle('active', String(t.dataset.slot) === String(slot));
+  });
+
+  const isTest = slot === 'test';
+  document.getElementById('slotSection').style.display = isTest ? 'none' : 'block';
+  document.getElementById('testSection').style.display = isTest ? 'block' : 'none';
+
+  if (isTest) {
+    writeTestForm(testForm);
+    document.getElementById('tTargetInfo').innerText = '';
+    document.getElementById('tPhonesInfo').innerText = '';
+    document.getElementById('tTextsInfo').innerText = '';
+    ['tPhonesFile','tTextsFile'].forEach(id => document.getElementById(id).value = '');
+    renderTestStats();
+  } else {
+    document.getElementById('activeSlotLabel').innerText = slot;
+    writeForm(forms[slot]);
+    document.getElementById('targetsPaste').value = '';
+    document.getElementById('targetsInfo').innerText = '';
+    document.getElementById('phonesInfo').innerText = '';
+    document.getElementById('textsInfo').innerText = '';
+    ['targetsFile','phonesFile','textsFile'].forEach(id => document.getElementById(id).value = '');
+    renderActiveStats();
+  }
+}
+
+/* ---------- Slot actions ---------- */
 async function saveTargets() {
   const file = document.getElementById('targetsFile').files[0];
   const paste = document.getElementById('targetsPaste').value;
@@ -585,9 +835,8 @@ async function saveTargets() {
   const r = await fetch(`/api/save-targets/${activeSlot}`, {method:'POST', body:fd});
   const d = await r.json();
   document.getElementById('targetsInfo').innerText = d.message || d.error || '';
-  refreshBoth();
+  refreshAll();
 }
-
 async function savePhones() {
   const file = document.getElementById('phonesFile').files[0];
   if (!file) { alert('اختر ملف أرقام'); return; }
@@ -596,9 +845,8 @@ async function savePhones() {
   const r = await fetch(`/api/save-phones/${activeSlot}`, {method:'POST', body:fd});
   const d = await r.json();
   document.getElementById('phonesInfo').innerText = d.message || d.error || '';
-  refreshBoth();
+  refreshAll();
 }
-
 async function saveTexts() {
   const file = document.getElementById('textsFile').files[0];
   if (!file) { alert('اختر ملف نصوص'); return; }
@@ -607,9 +855,8 @@ async function saveTexts() {
   const r = await fetch(`/api/save-texts/${activeSlot}`, {method:'POST', body:fd});
   const d = await r.json();
   document.getElementById('textsInfo').innerText = d.message || d.error || '';
-  refreshBoth();
+  refreshAll();
 }
-
 async function startJob() {
   const body = {
     messages_per_ip: parseInt(document.getElementById('msgPerIp').value) || 1,
@@ -624,36 +871,96 @@ async function startJob() {
   const d = await r.json();
   if (!r.ok) { alert(d.error || 'خطأ'); return; }
   startPolling();
-  refreshBoth();
+  refreshAll();
 }
-
 async function stopJob() {
   await fetch(`/api/stop/${activeSlot}`, {method:'POST'});
-  refreshBoth();
+  refreshAll();
 }
-
 async function resetProgress() {
   if (!confirm('تصفير كل التقدم لهذا التبويب؟')) return;
   const r = await fetch(`/api/reset/${activeSlot}`, {method:'POST'});
   const d = await r.json();
   if (d.error) { alert(d.error); return; }
-  refreshBoth();
+  refreshAll();
 }
-
 function downloadSuccess() { window.location.href = `/api/download-success/${activeSlot}`; }
 
-function updateTabs() {
-  for (const s of [1, 2]) {
+/* ---------- Test actions ---------- */
+async function saveTestTarget() {
+  const target = document.getElementById('tTarget').value.trim();
+  if (!target) { alert('أدخل عنوان الراوتر'); return; }
+  const r = await fetch('/api/test/save-target', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({target})
+  });
+  const d = await r.json();
+  document.getElementById('tTargetInfo').innerText = d.message || d.error || '';
+  refreshAll();
+}
+async function saveTestPhones() {
+  const file = document.getElementById('tPhonesFile').files[0];
+  if (!file) { alert('اختر ملف أرقام'); return; }
+  const fd = new FormData();
+  fd.append('file', file);
+  const r = await fetch('/api/test/save-phones', {method:'POST', body:fd});
+  const d = await r.json();
+  document.getElementById('tPhonesInfo').innerText = d.message || d.error || '';
+  refreshAll();
+}
+async function saveTestTexts() {
+  const file = document.getElementById('tTextsFile').files[0];
+  if (!file) { alert('اختر ملف نصوص'); return; }
+  const fd = new FormData();
+  fd.append('file', file);
+  const r = await fetch('/api/test/save-texts', {method:'POST', body:fd});
+  const d = await r.json();
+  document.getElementById('tTextsInfo').innerText = d.message || d.error || '';
+  refreshAll();
+}
+async function startTest() {
+  const target = document.getElementById('tTarget').value.trim();
+  if (!target) { alert('أدخل عنوان الراوتر'); return; }
+  const body = {
+    target,
+    delay_between_messages: parseInt(document.getElementById('tDelay').value) || 10
+  };
+  const r = await fetch('/api/test/start', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)
+  });
+  const d = await r.json();
+  if (!r.ok) { alert(d.error || 'خطأ'); return; }
+  startPolling();
+  refreshAll();
+}
+async function stopTest() {
+  await fetch('/api/test/stop', {method:'POST'});
+  refreshAll();
+}
+async function resetTest() {
+  if (!confirm('تصفير اختبار الراوتر؟ (الأرقام والنصوص والعنوان يبقون)')) return;
+  const r = await fetch('/api/test/reset', {method:'POST'});
+  const d = await r.json();
+  if (d.error) { alert(d.error); return; }
+  refreshAll();
+}
+function downloadTestSuccess() { window.location.href = '/api/test/download-success'; }
+
+/* ---------- Render ---------- */
+function updateBadges() {
+  for (const s of [1, 2, 3]) {
     const d = slotStatus[s];
     const badge = document.getElementById('badge' + s);
     if (!d) { badge.textContent = ''; continue; }
-    if (d.running) {
-      badge.textContent = `🟡 ${d.done}/${d.total}`;
-    } else if (d.done > 0) {
-      badge.textContent = `⚪ ${d.done}/${d.total}`;
-    } else {
-      badge.textContent = '';
-    }
+    if (d.running) badge.textContent = `🟡 ${d.done}/${d.total}`;
+    else if (d.success > 0) badge.textContent = `${d.success}✓`;
+    else badge.textContent = '';
+  }
+  const badgeT = document.getElementById('badgeTest');
+  if (testStatus) {
+    if (testStatus.running) badgeT.textContent = `🟡 ${testStatus.done}/${testStatus.total}`;
+    else if (testStatus.success > 0) badgeT.textContent = `${testStatus.success}✓`;
+    else badgeT.textContent = '';
   }
 }
 
@@ -678,16 +985,42 @@ function renderActiveStats() {
   document.getElementById('btnStop').disabled = !d.running;
 }
 
-async function refreshBoth() {
+function renderTestStats() {
+  if (!testStatus) return;
+  const d = testStatus;
+  document.getElementById('tTotal').innerText = d.total || 0;
+  document.getElementById('tDone').innerText = d.done || 0;
+  document.getElementById('tSuccess').innerText = d.success || 0;
+  document.getElementById('tFailed').innerText = d.failed || 0;
+  const pct = d.total ? Math.round((d.done / d.total) * 100) : 0;
+  document.getElementById('tProg').style.width = pct + '%';
+  let line = d.running ? '🟡 يعمل الآن' : '⚪ متوقف';
+  if (d.current_phone) line += ' | ' + d.current_phone;
+  if (d.target) line += ' | راوتر: ' + d.target;
+  if (d.started_at) line += ' | بدأ: ' + d.started_at;
+  if (d.phones_count !== undefined) line += ' | أرقام: ' + d.phones_count;
+  if (d.texts_count !== undefined) line += ' | نصوص: ' + d.texts_count;
+  if (d.remaining_count !== undefined) line += ' | متبقي: ' + d.remaining_count;
+  document.getElementById('tStatusLine').innerText = line;
+  document.getElementById('tBtnStart').disabled = !!d.running;
+  document.getElementById('tBtnStop').disabled = !d.running;
+}
+
+async function refreshAll() {
   try {
-    const [r1, r2] = await Promise.all([
+    const [r1, r2, r3, rt] = await Promise.all([
       fetch('/api/status/1').then(r => r.json()),
-      fetch('/api/status/2').then(r => r.json())
+      fetch('/api/status/2').then(r => r.json()),
+      fetch('/api/status/3').then(r => r.json()),
+      fetch('/api/test/status').then(r => r.json())
     ]);
     slotStatus[1] = r1;
     slotStatus[2] = r2;
-    updateTabs();
-    renderActiveStats();
+    slotStatus[3] = r3;
+    testStatus = rt;
+    updateBadges();
+    if (activeSlot === 'test') renderTestStats();
+    else renderActiveStats();
   } catch (e) {}
 }
 
@@ -695,8 +1028,10 @@ let pollTimer = null;
 function startPolling() {
   if (pollTimer) return;
   pollTimer = setInterval(async () => {
-    await refreshBoth();
-    if (!slotStatus[1]?.running && !slotStatus[2]?.running) {
+    await refreshAll();
+    const anyRunning = slotStatus[1]?.running || slotStatus[2]?.running ||
+                       slotStatus[3]?.running || testStatus?.running;
+    if (!anyRunning) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
@@ -707,7 +1042,7 @@ async function initSettings() {
   try {
     const r = await fetch('/api/settings');
     const d = await r.json();
-    for (const s of [1, 2]) {
+    for (const s of [1, 2, 3]) {
       const sd = d[s] || {};
       forms[s] = {
         msgPerIp: sd.messages_per_ip || 1,
@@ -717,14 +1052,22 @@ async function initSettings() {
         delayMax: sd.delay_max || 18
       };
     }
-    writeForm(forms[activeSlot]);
+    const ts = d.test || {};
+    testForm = {
+      target: ts.target || '',
+      delay: ts.delay_between_messages || 10
+    };
+    if (activeSlot === 'test') writeTestForm(testForm);
+    else writeForm(forms[activeSlot]);
   } catch (e) {}
 }
 
 (async () => {
   await initSettings();
-  await refreshBoth();
-  if (slotStatus[1]?.running || slotStatus[2]?.running) startPolling();
+  await refreshAll();
+  const anyRunning = slotStatus[1]?.running || slotStatus[2]?.running ||
+                     slotStatus[3]?.running || testStatus?.running;
+  if (anyRunning) startPolling();
 })();
 </script>
 </body>
@@ -754,6 +1097,7 @@ def logout():
     session.pop("logged_in", None)
     return redirect(url_for("login"))
 
+# ---------- Slot: Save files ----------
 @app.route("/api/save-targets/<int:slot>", methods=["POST"])
 @require_login
 def api_save_targets(slot):
@@ -809,6 +1153,7 @@ def api_save_texts(slot):
         fh.write("\n".join(lines) + "\n")
     return jsonify({"message": f"تم حفظ {len(lines)} نص"})
 
+# ---------- Slot: Start/Stop/Reset ----------
 @app.route("/api/start/<int:slot>", methods=["POST"])
 @require_login
 def api_start(slot):
@@ -825,10 +1170,10 @@ def api_start(slot):
         return jsonify({"error": "لا يوجد عناوين في هذا التبويب"}), 400
     phones = load_lines(files["phones"])
     if not phones:
-        return jsonify({"error": "لا يوجد ملف أرقام. ارفع ملف أرقام أولاً"}), 400
+        return jsonify({"error": "لا يوجد ملف أرقام"}), 400
     texts = load_lines(files["texts"])
     if not texts:
-        return jsonify({"error": "لا يوجد ملف نصوص. ارفع ملف نصوص أولاً"}), 400
+        return jsonify({"error": "لا يوجد ملف نصوص"}), 400
 
     messages_per_ip = max(1, min(20, int(data.get("messages_per_ip", 1))))
     cycles = max(1, min(50, int(data.get("cycles", 1))))
@@ -863,7 +1208,7 @@ def api_stop(slot):
         return jsonify({"error": "invalid slot"}), 400
     with job_locks[slot]:
         current_jobs[slot]["stop_requested"] = True
-    save_job(slot)
+    save_slot_job(slot)
     return jsonify({"status": "stopping"})
 
 @app.route("/api/reset/<int:slot>", methods=["POST"])
@@ -881,6 +1226,7 @@ def api_reset(slot):
         current_jobs[slot].update(new_job_state())
     return jsonify({"status": "reset"})
 
+# ---------- Slot: Status ----------
 @app.route("/api/status/<int:slot>")
 @require_login
 def api_status(slot):
@@ -891,11 +1237,7 @@ def api_status(slot):
         job_snapshot = dict(current_jobs[slot])
     disk = load_json(files["job"], {})
 
-    if job_snapshot.get("running"):
-        status = job_snapshot
-    else:
-        status = disk if disk else job_snapshot
-
+    status = job_snapshot if job_snapshot.get("running") else (disk if disk else job_snapshot)
     status["success"] = load_success_count(slot)
     already = load_checked(slot)
     all_t = load_lines(files["targets"])
@@ -907,19 +1249,22 @@ def api_status(slot):
     status["checked_count"] = len(already)
     if not status.get("running"):
         status["total"] = len(remaining) * status.get("cycles", 1)
-        status["done"] = 0
-        status["success"] = load_success_count(slot)
+        status["done"] = len(already)
         status["failed"] = 0
     return jsonify(status)
 
+# ---------- Settings ----------
 @app.route("/api/settings")
 @require_login
 def api_settings():
     return jsonify({
         "1": load_json(slot_files(1)["settings"], {}),
         "2": load_json(slot_files(2)["settings"], {}),
+        "3": load_json(slot_files(3)["settings"], {}),
+        "test": load_json(test_files()["settings"], {}),
     })
 
+# ---------- Slot: Download success ----------
 @app.route("/api/download-success/<int:slot>")
 @require_login
 def api_download_success(slot):
@@ -933,6 +1278,158 @@ def api_download_success(slot):
     return Response(
         content, mimetype="text/plain",
         headers={"Content-Disposition": f"attachment;filename=sms_success_{slot}.txt"}
+    )
+
+# ====================== Test routes ======================
+
+@app.route("/api/test/save-target", methods=["POST"])
+@require_login
+def api_test_save_target():
+    data = request.json or {}
+    target = (data.get("target") or "").strip()
+    if not target:
+        return jsonify({"error": "العنوان مطلوب"}), 400
+    n = normalize_target(target)
+    if not n:
+        return jsonify({"error": "عنوان غير صالح"}), 400
+    settings = load_json(test_files()["settings"], {})
+    settings["target"] = n
+    save_json(test_files()["settings"], settings)
+    with open(test_files()["target"], "w", encoding="utf-8") as f:
+        f.write(n + "\n")
+    return jsonify({"message": f"تم الحفظ: {n}", "target": n})
+
+@app.route("/api/test/save-phones", methods=["POST"])
+@require_login
+def api_test_save_phones():
+    f = request.files.get("file")
+    if not f:
+        return jsonify({"message": "لا يوجد ملف"}), 400
+    content = f.read().decode("utf-8", errors="ignore")
+    lines = [l.strip() for l in content.splitlines() if l.strip() and not l.strip().startswith("#")]
+    if not lines:
+        return jsonify({"message": "الملف فارغ"}), 400
+    with open(test_files()["phones"], "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return jsonify({"message": f"تم حفظ {len(lines)} رقم"})
+
+@app.route("/api/test/save-texts", methods=["POST"])
+@require_login
+def api_test_save_texts():
+    f = request.files.get("file")
+    if not f:
+        return jsonify({"message": "لا يوجد ملف"}), 400
+    content = f.read().decode("utf-8", errors="ignore")
+    lines = [l.strip() for l in content.splitlines() if l.strip()]
+    if not lines:
+        return jsonify({"message": "الملف فارغ"}), 400
+    with open(test_files()["texts"], "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return jsonify({"message": f"تم حفظ {len(lines)} نص"})
+
+@app.route("/api/test/start", methods=["POST"])
+@require_login
+def api_test_start():
+    if test_job.get("running"):
+        return jsonify({"error": "الاختبار يعمل بالفعل"}), 400
+    data = request.json or {}
+    target_raw = (data.get("target") or "").strip()
+    if not target_raw:
+        return jsonify({"error": "أدخل عنوان الراوتر"}), 400
+    target = normalize_target(target_raw)
+    if not target:
+        return jsonify({"error": "عنوان غير صالح"}), 400
+
+    files = test_files()
+    phones = load_lines(files["phones"])
+    if not phones:
+        return jsonify({"error": "ارفع ملف الأرقام أولاً"}), 400
+    texts = load_lines(files["texts"])
+    if not texts:
+        return jsonify({"error": "ارفع ملف النصوص أولاً"}), 400
+
+    already = load_test_checked()
+    remaining = [p for p in phones if p not in already]
+    if not remaining:
+        return jsonify({"error": "كل الأرقام تم اختبارها. اضغط تصفير لإعادة الاختبار"}), 400
+
+    delay = max(1, min(600, int(data.get("delay_between_messages", 10))))
+
+    save_json(files["settings"], {
+        "target": target,
+        "delay_between_messages": delay,
+    })
+    with open(files["target"], "w", encoding="utf-8") as f:
+        f.write(target + "\n")
+
+    t = threading.Thread(target=run_test_job, args=(target, delay), daemon=True)
+    t.start()
+    return jsonify({
+        "status": "started", "target": target,
+        "phones": len(phones), "remaining": len(remaining),
+        "texts": len(texts)
+    })
+
+@app.route("/api/test/stop", methods=["POST"])
+@require_login
+def api_test_stop():
+    with test_job_lock:
+        test_job["stop_requested"] = True
+    save_test_job()
+    return jsonify({"status": "stopping"})
+
+@app.route("/api/test/reset", methods=["POST"])
+@require_login
+def api_test_reset():
+    if test_job.get("running"):
+        return jsonify({"error": "أوقف الاختبار أولاً"}), 400
+    files = test_files()
+    for k in ("checked", "success", "job"):
+        if os.path.exists(files[k]):
+            os.remove(files[k])
+    with test_job_lock:
+        test_job.update(new_test_job_state())
+    return jsonify({"status": "reset"})
+
+@app.route("/api/test/status")
+@require_login
+def api_test_status():
+    files = test_files()
+    with test_job_lock:
+        job = dict(test_job)
+
+    checked = load_test_checked()
+    all_phones = load_lines(files["phones"])
+    remaining = [p for p in all_phones if p not in checked]
+    success_count = len(load_lines(files["success"]))
+    settings = load_json(files["settings"], {})
+
+    status = job.copy()
+    status["phones_count"] = len(all_phones)
+    status["checked_count"] = len(checked)
+    status["remaining_count"] = len(remaining)
+    status["texts_count"] = len(load_lines(files["texts"]))
+    status["success"] = success_count
+    status["failed"] = len(checked) - success_count
+    status["target"] = job.get("target") or settings.get("target", "")
+
+    if not status.get("running"):
+        status["total"] = len(remaining)
+        status["done"] = len(checked)
+
+    return jsonify(status)
+
+@app.route("/api/test/download-success")
+@require_login
+def api_test_download_success():
+    path = test_files()["success"]
+    if not os.path.exists(path):
+        return "لا توجد نتائج", 404
+    with open(path, "r", encoding="utf-8") as f:
+        content = f.read()
+    return Response(
+        content, mimetype="text/plain",
+        headers={"Content-Disposition": "attachment;filename=test_success.txt"}
     )
 
 if __name__ == "__main__":
